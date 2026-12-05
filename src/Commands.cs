@@ -9,11 +9,32 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Win32.SafeHandles;
 
 namespace CleanSystem
 {
-    internal enum CommandAction { None, RemoveFolder, ClearContents, GoModules, GoBuild, PubCache, FvmVersion, OpenEditor, WindowsUpdateDownloads }
+    internal enum CommandAction
+    {
+        None,
+        RemoveFolder,
+        ClearContents,
+        GoModules,
+        GoBuild,
+        NpmCache,
+        PnpmStore,
+        YarnCache,
+        BunCache,
+        DenoCache,
+        PipCache,
+        UvCache,
+        CondaClean,
+        ComposerCache,
+        NugetHttpCache,
+        NugetGlobalPackages,
+        PubCache,
+        FvmVersion,
+        OpenEditor,
+        WindowsUpdateDownloads
+    }
 
     internal sealed class CommandPlan
     {
@@ -62,41 +83,91 @@ namespace CleanSystem
 
     internal sealed class CommandRunner
     {
-        private readonly List<CleanupGroup> definitions;
+        private readonly Func<List<CleanupGroup>> definitionsProvider;
         private readonly bool requireCDrive;
         private readonly Func<string, string> resolveTool;
         private readonly Func<bool> javaActive;
         private readonly Func<bool> codexActive;
         private readonly Func<bool> administrator;
+        private readonly Func<bool> dotnetActive;
 
-        public CommandRunner() : this(new Cleaner().NewGroups(), true, ResolveTool, Cleaner.JavaMayBeActive, CodexMayBeActive) { }
-        internal CommandRunner(IEnumerable<CleanupGroup> groups, bool requireC, Func<string, string> resolver, Func<bool> javaProbe, Func<bool> codexProbe, Func<bool> adminProbe = null)
+        public CommandRunner()
+            : this(new Cleaner().NewGroups(), true, ResolveTool, Cleaner.JavaMayBeActive, CodexMayBeActive, null, Cleaner.DotnetMayBeActive) { }
+
+        // Shares the live Cleaner instance from MainController so startup never spawns duplicate discovery processes.
+        internal CommandRunner(Cleaner sharedCleaner)
+            : this(() => sharedCleaner.NewGroups(), true, ResolveTool, Cleaner.JavaMayBeActive, CodexMayBeActive, null, Cleaner.DotnetMayBeActive) { }
+
+        internal CommandRunner(IEnumerable<CleanupGroup> groups, bool requireC, Func<string, string> resolver, Func<bool> javaProbe, Func<bool> codexProbe, Func<bool> adminProbe = null, Func<bool> dotnetProbe = null)
+            : this( SnapshotProvider(groups), requireC, resolver, javaProbe, codexProbe, adminProbe, dotnetProbe) { }
+
+        private CommandRunner(Func<List<CleanupGroup>> provider, bool requireC, Func<string, string> resolver, Func<bool> javaProbe, Func<bool> codexProbe, Func<bool> adminProbe, Func<bool> dotnetProbe)
         {
-            definitions = groups.ToList(); requireCDrive = requireC;
+            definitionsProvider = provider; requireCDrive = requireC;
             resolveTool = resolver; javaActive = javaProbe; codexActive = codexProbe;
             administrator = adminProbe ?? WindowsUpdateCache.IsAdministrator;
+            dotnetActive = dotnetProbe ?? (() => false);
         }
+
+        private static Func<List<CleanupGroup>> SnapshotProvider(IEnumerable<CleanupGroup> groups)
+        {
+            List<CleanupGroup> snapshot = groups.ToList();
+            return () => snapshot;
+        }
+
         public static CommandAction ActionFor(string id)
         {
             switch (id)
             {
                 case WindowsUpdateCache.GroupId: return CommandAction.WindowsUpdateDownloads;
-                case "gradle-caches": case "gradle-daemon": case "gitnexus-data": return CommandAction.RemoveFolder;
-                case "maven-repository": case "generic-cache": case "codex-data": case "gemini-data": return CommandAction.ClearContents;
+                case "gradle-caches": case "gradle-daemon": case "gitnexus-data":
+                case "gradle-wrapper-dists": case "gradle-config-cache": case "gradle-native":
+                case "dart-server-cache": case "android-cache": case "android-build-cache":
+                    return CommandAction.RemoveFolder;
+                case "maven-repository": case "generic-cache": case "codex-data": case "gemini-data":
+                case "playwright-browsers": case "cypress-cache": case "puppeteer-cache":
+                case "yarn-berry-cache": case "pnpm-cache":
+                case "cargo-registry-cache": case "cargo-registry-src": case "cargo-git-checkouts": case "cargo-git-db":
+                case "rustup-downloads": case "rustup-tmp":
+                case "poetry-cache": case "chocolatey-cache": case "scoop-cache":
+                case "squirrel-temp": case "teams-cache":
+                    return CommandAction.ClearContents;
                 case "go-modules": return CommandAction.GoModules;
                 case "go-build": return CommandAction.GoBuild;
+                case "npm-cache": return CommandAction.NpmCache;
+                case "pnpm-store": return CommandAction.PnpmStore;
+                case "yarn-cache": return CommandAction.YarnCache;
+                case "bun-cache": return CommandAction.BunCache;
+                case "deno-cache": return CommandAction.DenoCache;
+                case "pip-cache": return CommandAction.PipCache;
+                case "uv-cache": return CommandAction.UvCache;
+                case "conda-pkgs": return CommandAction.CondaClean;
+                case "composer-cache": return CommandAction.ComposerCache;
+                case "nuget-http-cache": return CommandAction.NugetHttpCache;
+                case "nuget-global-packages": return CommandAction.NugetGlobalPackages;
                 case "pub-cache": return CommandAction.PubCache;
                 case "fvm-sdks": return CommandAction.FvmVersion;
                 case "vscode-extensions": case "cursor-extensions": return CommandAction.OpenEditor;
                 default: return CommandAction.None;
             }
         }
+
         // A command that needs a CLI is only offered when that CLI is on PATH; the mapping is fixed per id.
         public static string ToolFor(string id)
         {
             switch (id)
             {
                 case "go-modules": case "go-build": return "go";
+                case "npm-cache": return "npm";
+                case "pnpm-store": return "pnpm";
+                case "yarn-cache": return "yarn";
+                case "bun-cache": return "bun";
+                case "deno-cache": return "deno";
+                case "pip-cache": return "pip";
+                case "uv-cache": return "uv";
+                case "conda-pkgs": return "conda";
+                case "composer-cache": return "composer";
+                case "nuget-http-cache": case "nuget-global-packages": return "dotnet";
                 case "pub-cache": return "flutter";
                 case "fvm-sdks": return "fvm";
                 case "vscode-extensions": return "code";
@@ -104,10 +175,12 @@ namespace CleanSystem
                 default: return null;
             }
         }
+
         public static string ButtonText(string id)
         {
             return ButtonTextForAction(ActionFor(id), id);
         }
+
         public static string ButtonTextForAction(CommandAction action, string id)
         {
             switch (action)
@@ -118,13 +191,15 @@ namespace CleanSystem
                 default: return "Chạy lệnh";
             }
         }
+
         private CleanupGroup Definition(string id)
         {
-            var group = definitions.SingleOrDefault(g => g.Id == id && g.IsDeveloper);
+            var group = definitionsProvider().SingleOrDefault(g => g.Id == id && g.IsDeveloper);
             if (group == null || group.EffectiveAction == CommandAction.None) throw new ArgumentException("Mục này không có lệnh được hỗ trợ.");
             if (requireCDrive && !PathPolicy.IsOnC(group.Root)) throw new IOException("Lệnh chỉ được chạy trong các thư mục cho phép trên ổ C.");
             return group;
         }
+
         public CommandPlan Prepare(string id, string version = null)
         {
             var group = Definition(id);
@@ -137,19 +212,80 @@ namespace CleanSystem
                     break;
                 case CommandAction.RemoveFolder:
                     plan.DisplayCommand = "Remove-Item -LiteralPath " + Quote(group.Root) + " -Recurse -Force";
-                    plan.Description = id == "gitnexus-data" ? "Xóa toàn bộ .gitnexus của tài khoản, gồm indexes và registry.json. Dừng GitNexus server/MCP trước khi chạy." : "Xóa toàn bộ thư mục, gồm dependency/cache hoặc dữ liệu daemon. Đóng IDE, dừng build và các Gradle daemon trước khi chạy.";
+                    plan.Description = id == "gitnexus-data" ? "Xóa toàn bộ .gitnexus của tài khoản, gồm indexes và registry.json. Dừng GitNexus server/MCP trước khi chạy." :
+                        !String.IsNullOrEmpty(group.Guidance) ? group.Guidance :
+                        "Xóa toàn bộ thư mục, gồm dependency/cache hoặc dữ liệu daemon. Đóng IDE, dừng build và các tiến trình liên quan trước khi chạy.";
                     break;
                 case CommandAction.ClearContents:
                     plan.DisplayCommand = "Get-ChildItem -LiteralPath " + Quote(group.Root) + " -Force | Remove-Item -Recurse -Force";
                     plan.Description = id == "maven-repository" ? "Xóa mọi artifact trong repository, gồm artifact nội bộ chưa publish. Giữ thư mục repository và settings.xml ở bên ngoài. Có thể không khôi phục được artifact nội bộ." :
                         id == "codex-data" ? "Xóa toàn bộ nội dung .codex: cấu hình, đăng nhập, lịch sử, skills, plugins và worktrees có thể mất vĩnh viễn. Đóng Codex trước khi chạy. Giữ thư mục gốc." :
                         id == "gemini-data" ? "Xóa toàn bộ nội dung .gemini, gồm cấu hình, xác thực và phiên làm việc nếu có. Đóng Gemini trước khi chạy. Giữ thư mục gốc." :
-                        "Xóa mọi nội dung trong .cache của các công cụ, không chỉ file cũ. Kiểm tra và sao lưu dữ liệu cần giữ; đóng các công cụ đang dùng cache. Giữ thư mục gốc.";
+                        id == "playwright-browsers" ? "Xóa mọi trình duyệt kiểm thử đã tải trong ms-playwright, giữ thư mục gốc. Cần chạy lại npx playwright install khi dùng tiếp." :
+                        id == "cypress-cache" ? "Xóa mọi binary Cypress đã lưu cache, giữ thư mục gốc. Cần chạy lại npx cypress install khi dùng tiếp." :
+                        id == "puppeteer-cache" ? "Xóa các bản trình duyệt tải về cho Puppeteer, giữ thư mục gốc. Cần tải lại khi chạy Puppeteer." :
+                        !String.IsNullOrEmpty(group.Guidance) ? group.Guidance :
+                        "Xóa mọi nội dung trong " + group.Name + " (giữ thư mục gốc). Kiểm tra và sao lưu dữ liệu cần giữ; đóng các ứng dụng đang dùng trước khi chạy.";
                     break;
                 case CommandAction.GoModules: case CommandAction.GoBuild:
                     plan.Executable = RequireTool("go"); plan.Arguments = plan.Action == CommandAction.GoModules ? "clean -modcache" : "clean -cache";
                     plan.DisplayCommand = (plan.Action == CommandAction.GoModules ? "$env:GOMODCACHE = " : "$env:GOCACHE = ") + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
                     plan.Description = "Đóng build Go trước khi chạy. Go dọn toàn bộ cache này, không áp dụng ngưỡng tuổi file. Dependency/cache cần tải hoặc tạo lại. Không xóa go/src hoặc go/bin.";
+                    break;
+                case CommandAction.NpmCache:
+                    plan.Executable = RequireTool("npm"); plan.Arguments = "cache clean --force";
+                    plan.DisplayCommand = "$env:npm_config_cache = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Dọn toàn bộ npm cache tại đường dẫn hiển thị. Đóng các tiến trình npm install/build trước khi chạy. Không xóa node_modules của dự án.";
+                    break;
+                case CommandAction.PnpmStore:
+                    plan.Executable = RequireTool("pnpm"); plan.Arguments = "store prune";
+                    plan.DisplayCommand = "$env:NPM_CONFIG_STORE_DIR = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Chạy pnpm store prune để xóa các package mồ côi không còn hard-link tới bất kỳ dự án nào. Các dự án hiện có được giữ an toàn.";
+                    break;
+                case CommandAction.YarnCache:
+                    plan.Executable = RequireTool("yarn"); plan.Arguments = "cache clean";
+                    plan.DisplayCommand = "$env:YARN_CACHE_FOLDER = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Dọn toàn bộ cache gói của Yarn tại đường dẫn hiển thị. Đóng tiến trình cài gói trước khi chạy.";
+                    break;
+                case CommandAction.BunCache:
+                    plan.Executable = RequireTool("bun"); plan.Arguments = "pm cache rm";
+                    plan.DisplayCommand = "$env:BUN_INSTALL_CACHE_DIR = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Xóa toàn bộ package cache của Bun tại đường dẫn hiển thị. Đóng các tiến trình bun đang cài gói trước khi chạy.";
+                    break;
+                case CommandAction.DenoCache:
+                    plan.Executable = RequireTool("deno"); plan.Arguments = "clean";
+                    plan.DisplayCommand = "$env:DENO_DIR = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Dọn cache biên dịch/module của Deno qua lệnh deno clean với biến DENO_DIR ghim vào đường dẫn hiển thị.";
+                    break;
+                case CommandAction.PipCache:
+                    plan.Executable = RequireTool("pip"); plan.Arguments = "cache purge";
+                    plan.DisplayCommand = "$env:PIP_CACHE_DIR = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Xóa toàn bộ wheel và gói tải về trong pip cache tại đường dẫn hiển thị. Không ảnh hưởng các gói Python đã cài hoặc .venv.";
+                    break;
+                case CommandAction.UvCache:
+                    plan.Executable = RequireTool("uv"); plan.Arguments = "cache clean";
+                    plan.DisplayCommand = "$env:UV_CACHE_DIR = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Xóa toàn bộ cache gói Python của uv tại đường dẫn hiển thị. Đóng các tiến trình uv đang chạy trước khi xác nhận.";
+                    break;
+                case CommandAction.CondaClean:
+                    plan.Executable = RequireTool("conda"); plan.Arguments = "clean --all --yes";
+                    plan.DisplayCommand = "$env:CONDA_PKGS_DIRS = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Chạy conda clean --all --yes để dọn tarballs, gói không dùng và cache trong thư mục pkgs hiển thị.";
+                    break;
+                case CommandAction.ComposerCache:
+                    plan.Executable = RequireTool("composer"); plan.Arguments = "clear-cache --no-interaction";
+                    plan.DisplayCommand = "$env:COMPOSER_CACHE_DIR = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Xóa toàn bộ cache gói PHP của Composer tại đường dẫn hiển thị. Không ảnh hưởng thư mục vendor của dự án.";
+                    break;
+                case CommandAction.NugetHttpCache:
+                    plan.Executable = RequireTool("dotnet"); plan.Arguments = "nuget locals http-cache --clear";
+                    plan.DisplayCommand = "$env:NUGET_HTTP_CACHE_PATH = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Xóa HTTP cache của NuGet tại đường dẫn hiển thị. Đóng Visual Studio, Rider và dừng các lệnh dotnet build/restore trước khi chạy.";
+                    break;
+                case CommandAction.NugetGlobalPackages:
+                    plan.Executable = RequireTool("dotnet"); plan.Arguments = "nuget locals global-packages --clear";
+                    plan.DisplayCommand = "$env:NUGET_PACKAGES = " + Quote(group.Root) + "\n& " + Quote(plan.Executable) + " " + plan.Arguments;
+                    plan.Description = "Xóa toàn bộ thư mục gói NuGet dùng chung tại đường dẫn hiển thị. Đóng Visual Studio, Rider và dừng build trước khi chạy; các dự án .NET sẽ cần restore lại gói.";
                     break;
                 case CommandAction.PubCache:
                     plan.Executable = RequireTool("flutter"); plan.Arguments = "pub cache clean --force";
@@ -172,12 +308,14 @@ namespace CleanSystem
             }
             return plan;
         }
+
         private string RequireTool(string name)
         {
             string executable = resolveTool(name);
             if (String.IsNullOrEmpty(executable) || !File.Exists(executable)) throw new IOException("Không tìm thấy " + name + " trong PATH. Cài công cụ hoặc mở lại ứng dụng sau khi cập nhật PATH.");
             return Path.GetFullPath(executable);
         }
+
         public static string ResolveTool(string name)
         {
             foreach (string directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
@@ -191,16 +329,12 @@ namespace CleanSystem
             }
             return null;
         }
+
         private static bool CodexMayBeActive()
         {
-            foreach (string name in new[] { "Codex", "OpenAI.Codex", "ChatGPT" })
-            {
-                var processes = Process.GetProcessesByName(name); bool active = processes.Length > 0;
-                foreach (var process in processes) process.Dispose();
-                if (active) return true;
-            }
-            return false;
+            return Cleaner.AnyProcessActive("Codex", "OpenAI.Codex", "ChatGPT");
         }
+
         public static string Quote(string text) { return "'" + text.Replace("'", "''") + "'"; }
 
         internal static void ValidateTree(string target, CancellationToken token, Action<int, string> progress = null, TimeSpan? timeout = null)
@@ -235,21 +369,22 @@ namespace CleanSystem
                 check();
                 string directory = pending.Pop();
                 if ((File.GetAttributes(PathPolicy.IOPath(directory)) & FileAttributes.ReparsePoint) != 0) throw new IOException("Thư mục đã đổi thành đường dẫn liên kết; chưa chạy lệnh.");
-                foreach (string ioEntry in Directory.EnumerateFileSystemEntries(PathPolicy.IOPath(directory)))
+                foreach (NativeFiles.DirectoryEntry entry in NativeFiles.EnumerateEntries(directory))
                 {
-                    string entry = PathPolicy.DisplayPath(ioEntry);
-                    check(); FileAttributes attributes = File.GetAttributes(ioEntry);
+                    check();
+                    FileAttributes attributes = entry.Attributes;
                     checkedEntries++;
                     if (progress != null && (checkedEntries % 1000 == 0 || timer.ElapsedMilliseconds - lastReport >= 1000)) {
                         lastReport = timer.ElapsedMilliseconds; progress(checkedEntries, directory);
                     }
-                    if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Có đường dẫn liên kết bên trong đích; chưa chạy lệnh: " + entry);
-                    if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Có đường dẫn liên kết bên trong đích; chưa chạy lệnh: " + entry.FullPath);
+                    if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry.FullPath);
                 }
             }
             check();
             if (progress != null) progress(checkedEntries, target);
         }
+
         private void ValidatePlan(CommandPlan plan)
         {
             var group = Definition(plan.GroupId);
@@ -258,10 +393,12 @@ namespace CleanSystem
             if (!String.Equals(expected, plan.Target, StringComparison.OrdinalIgnoreCase)) throw new IOException("Đường dẫn đích đã bị thay đổi.");
             var fresh = Prepare(plan.GroupId, plan.Version);
             if (fresh.DisplayCommand != plan.DisplayCommand || fresh.Executable != plan.Executable || fresh.Arguments != plan.Arguments) throw new IOException("Lệnh đã thay đổi sau khi chuẩn bị; hãy chọn lại.");
-            if ((group.Id == "gradle-caches" || group.Id == "gradle-daemon") && javaActive()) throw new IOException("Java/Gradle đang chạy. Đóng IDE và dừng daemon trước khi chạy lệnh.");
-            if (group.Id == "codex-data" && codexActive()) throw new IOException("Codex/ChatGPT đang chạy. Đóng ứng dụng đó rồi chạy lại Dọn dẹp ổ cứng để reset .codex.");
+            if ((group.OwnerGuard == "java" || group.Id == "gradle-caches" || group.Id == "gradle-daemon") && javaActive()) throw new IOException("Java/Gradle đang chạy. Đóng IDE và dừng daemon trước khi chạy lệnh.");
+            if ((group.OwnerGuard == "codex" || group.Id == "codex-data") && codexActive()) throw new IOException("Codex/ChatGPT đang chạy. Đóng ứng dụng đó rồi chạy lại Dọn dẹp ổ cứng để reset .codex.");
+            if ((group.OwnerGuard == "dotnet" || group.Id == "nuget-http-cache" || group.Id == "nuget-global-packages") && dotnetActive()) throw new IOException("Visual Studio / MSBuild / dotnet đang chạy. Đóng IDE và dừng build trước khi dọn NuGet cache.");
             if (plan.Action == CommandAction.WindowsUpdateDownloads && !administrator()) throw new IOException("Mục Windows Update cần quyền quản trị. Đóng ứng dụng, nhấp phải DonDepOCung.exe và chọn Run as administrator. Chưa dừng dịch vụ hoặc xóa dữ liệu.");
         }
+
         internal static string BuildScript(CommandPlan plan, int validationTimeoutSeconds = 60)
         {
             if (validationTimeoutSeconds < 0) throw new ArgumentOutOfRangeException("validationTimeoutSeconds");
@@ -305,16 +442,26 @@ namespace CleanSystem
             {
                 if (plan.Action == CommandAction.GoModules) script += "$env:GOMODCACHE = " + root + "\n$env:GOTOOLCHAIN = 'local'\n";
                 if (plan.Action == CommandAction.GoBuild) script += "$env:GOCACHE = " + root + "\n$env:GOTOOLCHAIN = 'local'\n";
+                if (plan.Action == CommandAction.NpmCache) script += "$env:npm_config_cache = " + root + "\n$env:NPM_CONFIG_CACHE = " + root + "\n$env:NPM_CONFIG_UPDATE_NOTIFIER = 'false'\n";
+                if (plan.Action == CommandAction.PnpmStore) script += "$env:NPM_CONFIG_STORE_DIR = " + root + "\n$env:PNPM_STORE_PATH = " + root + "\n";
+                if (plan.Action == CommandAction.YarnCache) script += "$env:YARN_CACHE_FOLDER = " + root + "\n";
+                if (plan.Action == CommandAction.BunCache) script += "$env:BUN_INSTALL_CACHE_DIR = " + root + "\n";
+                if (plan.Action == CommandAction.DenoCache) script += "$env:DENO_DIR = " + root + "\n";
+                if (plan.Action == CommandAction.PipCache) script += "$env:PIP_CACHE_DIR = " + root + "\n$env:PIP_DISABLE_PIP_VERSION_CHECK = '1'\n";
+                if (plan.Action == CommandAction.UvCache) script += "$env:UV_CACHE_DIR = " + root + "\n";
+                if (plan.Action == CommandAction.CondaClean) script += "$env:CONDA_PKGS_DIRS = " + root + "\n";
+                if (plan.Action == CommandAction.ComposerCache) script += "$env:COMPOSER_CACHE_DIR = " + root + "\n";
+                if (plan.Action == CommandAction.NugetHttpCache) script += "$env:NUGET_HTTP_CACHE_PATH = " + root + "\n$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'\n$env:DOTNET_NOLOGO = '1'\n";
+                if (plan.Action == CommandAction.NugetGlobalPackages) script += "$env:NUGET_PACKAGES = " + root + "\n$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'\n$env:DOTNET_NOLOGO = '1'\n";
                 if (plan.Action == CommandAction.PubCache) script += "$env:PUB_CACHE = " + root + "\n$env:FLUTTER_SUPPRESS_ANALYTICS = 'true'\n";
                 if (plan.Action == CommandAction.FvmVersion) script += "$env:FVM_CACHE_PATH = " + root + "\n& " + Quote(plan.Executable) + " list\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n";
                 script += "& " + Quote(plan.Executable) + " " + plan.Arguments + "\nexit $LASTEXITCODE\n";
             }
             return script + "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }\n";
         }
+
         private static string BuildCacheCleanup(string target, bool removeRoot)
         {
-            // No interactive PowerShell prompts. A per-file access/lock failure is logged and
-            // skipped; changed links still stop the operation because scope cannot be trusted.
             return @"
 $script:cleanSystemDeleted = 0
 $script:cleanSystemSkipped = 0
@@ -345,6 +492,7 @@ function Remove-CleanSystemCacheEntry([string]$path) {
                 "[Console]::WriteLine('SUMMARY deleted=' + $script:cleanSystemDeleted + '; skipped=' + $script:cleanSystemSkipped)\n" +
                 "if ($script:cleanSystemSkipped -gt 0) { exit 2 }; exit 0\n";
         }
+
         public CommandResult Run(CommandPlan plan, string logDirectory, CancellationToken token, Action<string> progress, Action serviceBoundary = null)
         {
             var result = new CommandResult();
@@ -394,7 +542,6 @@ function Remove-CleanSystemCacheEntry([string]$path) {
                         process.Start();
                         try { job.Attach(process); }
                         catch { if (!process.HasExited) process.Kill(); throw; }
-                        // The script waits on stdin, so no cleanup/tool child can start before job assignment and audit flush.
                         string summaryTail = "";
                         Task stdout = Task.Run(() => ReadLines(process.StandardOutput, line => {
                             if (plan.Action == CommandAction.ClearContents || plan.Action == CommandAction.RemoveFolder) {
@@ -425,7 +572,6 @@ function Remove-CleanSystemCacheEntry([string]$path) {
                             }
                         }
                         process.WaitForExit(); result.ExitCode = process.ExitCode;
-                        // Prevent a detached child from continuing cleanup after its launcher exits.
                         job.Stop(); Task.WaitAll(stdout, stderr);
                         if (loggingError != null) throw new IOException(recoveringServices ? "Không ghi được nhật ký; đã chờ lệnh kết thúc bước khởi động lại dịch vụ." : "Không ghi được nhật ký; đã dừng lệnh.", loggingError);
                         bool skippedCacheItems = result.ExitCode == 2 && result.Summary != null &&
@@ -442,9 +588,9 @@ function Remove-CleanSystemCacheEntry([string]$path) {
             lock (gate) result.Output = output.ToString();
             return result;
         }
+
         private static void ReadLines(StreamReader reader, Action<string> report, string prefix)
         {
-            // Chunked reads avoid unbounded allocation from tools emitting a single enormous line.
             var buffer = new char[2048]; int count;
             while ((count = reader.Read(buffer, 0, buffer.Length)) > 0) report(prefix + new string(buffer, 0, count));
         }
@@ -478,7 +624,7 @@ function Remove-CleanSystemCacheEntry([string]$path) {
         {
             handle = CreateJobObject(IntPtr.Zero, null);
             if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-            var limits = new ExtendedLimits(); limits.Basic.LimitFlags = killOnClose ? 0x2000u : 0u; // KILL_ON_JOB_CLOSE; service recovery must finish if the UI exits.
+            var limits = new ExtendedLimits(); limits.Basic.LimitFlags = killOnClose ? 0x2000u : 0u;
             if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf(limits))) { int error = Marshal.GetLastWin32Error(); Dispose(); throw new Win32Exception(error); }
         }
         public void Attach(Process process) { if (!AssignProcessToJobObject(handle, process.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error()); }

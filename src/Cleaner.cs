@@ -1,32 +1,42 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
 using System.Text.RegularExpressions;
-using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace CleanSystem
 {
-    internal enum CleanupRule { Temporary, GradleDerived, GradleLogs, InspectOnly }
+    internal enum CleanupRule
+    {
+        Temporary,
+        GradleDerived,
+        GradleLogs,
+        SafeCacheFolder,
+        SafeSubcaches,
+        BrowserSubcaches,
+        InspectOnly
+    }
 
     internal sealed class CleanupGroup
     {
         public string Id { get; private set; }
         public string Name { get; private set; }
         public string Description { get; private set; }
-        public string Root { get; private set; }
+        public string Root { get; internal set; }
         public bool Selected { get; set; }
         public bool IsDeveloper { get; private set; }
         public CleanupRule Rule { get; private set; }
         public bool CanClean { get { return Rule != CleanupRule.InspectOnly && BlockedReason == null; } }
         public string Guidance { get; private set; }
-        public string Commands { get; private set; }
+        public string Commands { get; internal set; }
         public string DocumentationUrl { get; private set; }
         // Policy carried by the group itself, so a row discovered at runtime
         // does not have to be added to the static switches in CommandRunner.
@@ -36,6 +46,8 @@ namespace CleanSystem
         public CommandAction? ActionOverride { get; private set; }
         public string RequiredToolOverride { get; private set; }
         public string Source { get; private set; }
+        public string OwnerGuard { get; internal set; }
+        public bool ProtectedFromRecycle { get; internal set; }
         public CommandAction EffectiveAction { get { return ActionOverride ?? CommandRunner.ActionFor(Id); } }
         public string EffectiveRequiredTool { get { return RequiredToolOverride ?? CommandRunner.ToolFor(Id); } }
         // A root resolved from the environment can fall outside C: keep the row visible but never measure or delete it.
@@ -46,15 +58,31 @@ namespace CleanSystem
         // Visible list filter: a row is relevant when its folder exists or the tool that would create it is installed.
         public bool Applicable { get { return Present || (RequiredTool != null && ToolPresent); } }
         public bool CanRunCommand { get { return IsDeveloper && BlockedReason == null && EffectiveAction != CommandAction.None && ToolPresent; } }
-        public string RunButtonText { get { return CommandRunner.ButtonTextForAction(EffectiveAction, Id); } }
+        public bool CanRecycle { get { return IsDeveloper && !ProtectedFromRecycle && BlockedReason == null && Present && Id != WindowsUpdateCache.GroupId; } }
+        public bool CanRunRowAction { get { return IsDeveloper && BlockedReason == null && (CanRunCommand || CanClean || Present); } }
+        public string RunButtonText
+        {
+            get
+            {
+                if (CanRunCommand) return CommandRunner.ButtonTextForAction(EffectiveAction, Id);
+                if (CanClean) return "Dọn cache";
+                return "Chi tiết…";
+            }
+        }
         public string RunHint
         {
             get
             {
                 if (BlockedReason != null) return BlockedReason;
                 string tool = RequiredTool;
-                if (tool != null && !ToolPresent) return "Cần cài " + tool + " và có trong PATH để chạy lệnh này.";
-                return "Chạy lệnh cho mục này sau khi xác nhận";
+                if (EffectiveAction != CommandAction.None && tool != null && !ToolPresent)
+                {
+                    if (CanClean) return "Chưa có " + tool + " trong PATH · bấm để quét và dọn trực tiếp các file cache đủ điều kiện.";
+                    return "Cần cài " + tool + " và có trong PATH để chạy lệnh CLI · bấm để xem chi tiết hoặc chuyển vào Thùng rác.";
+                }
+                if (CanRunCommand) return "Chạy thao tác cho mục này sau khi xác nhận";
+                if (CanClean) return "Quét và dọn riêng phần cache an toàn của thư mục này sau khi xác nhận";
+                return "Xem các thư mục con lớn nhất, hướng dẫn dọn hoặc chuyển vào Thùng rác";
             }
         }
         public string AvailabilityText
@@ -86,19 +114,24 @@ namespace CleanSystem
         public bool Measured { get; internal set; }
         public bool Partial { get; internal set; }
         public string TotalSizeText { get { return Measured ? (Partial ? "≥ " : "") + Format.Bytes(TotalBytes) : "—"; } }
+        public long SortableTotalBytes { get { return Measured ? TotalBytes : -1L; } }
         public string State { get; set; }
         public List<FileCandidate> Files { get; private set; }
-        public long Bytes { get { return Files.Sum(f => f.Length); } }
+        public long Bytes { get { return Files.Where(f => f.Included).Sum(f => f.Length); } }
+        public long SortableCleanBytes { get { return CanClean && Measured ? Bytes : -1L; } }
         public string SizeText { get { return CanClean ? Format.Bytes(Bytes) : "—"; } }
-        public int Count { get { return Files.Count; } }
+        public int Count { get { return Files.Count(f => f.Included); } }
         public CleanupGroup(string id, string name, string description, string root,
             bool developer = false, CleanupRule rule = CleanupRule.Temporary, string guidance = "", string commands = "", string documentationUrl = "",
-            CommandAction? action = null, string requiredTool = null, string source = null)
+            CommandAction? action = null, string requiredTool = null, string source = null,
+            string ownerGuard = null, bool protectedFromRecycle = false)
         {
             Id = id; Name = name; Description = description;
             Root = PathPolicy.Normalize(root);
             IsDeveloper = developer; Rule = rule; Guidance = guidance; Commands = commands; DocumentationUrl = documentationUrl;
             ActionOverride = action; RequiredToolOverride = requiredTool; Source = source;
+            OwnerGuard = ownerGuard ?? ((rule == CleanupRule.GradleDerived || rule == CleanupRule.GradleLogs || id == "gradle-caches" || id == "gradle-daemon") ? "java" : null);
+            ProtectedFromRecycle = protectedFromRecycle;
             Selected = id == "user-temp" || id == "windows-temp" || id == "fixture";
             if (!CanClean || developer) Selected = false;
             State = "Chưa quét"; Files = new List<FileCandidate>();
@@ -107,6 +140,7 @@ namespace CleanSystem
 
     internal sealed class FileCandidate
     {
+        public bool Included { get; set; }
         public string Path { get; internal set; }
         public string Root { get; internal set; }
         public string GroupName { get; internal set; }
@@ -116,8 +150,11 @@ namespace CleanSystem
         public uint Volume { get; internal set; }
         public ulong FileId { get; internal set; }
         public DateTime? ScanCutoffUtc { get; internal set; }
+        public string FileName { get { return System.IO.Path.GetFileName(Path); } }
+        public string Extension { get { return (System.IO.Path.GetExtension(Path) ?? "").ToLowerInvariant(); } }
         public string SizeText { get { return Format.Bytes(Length); } }
         public string ModifiedText { get { return LastWriteUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm"); } }
+        public FileCandidate() { Included = true; }
     }
 
     internal sealed class ScanResult
@@ -128,6 +165,18 @@ namespace CleanSystem
         public bool Canceled;
         public bool Limited;
         public DateTime CutoffUtc;
+
+        public long NonOverlappingMeasuredBytes()
+        {
+            var measured = Groups.Where(g => g.Measured).ToList();
+            long sum = 0;
+            foreach (var group in measured)
+            {
+                bool nestedInAnother = measured.Any(other => !Object.ReferenceEquals(other, group) && PathPolicy.IsWithin(group.Root, other.Root));
+                if (!nestedInAnother) sum += group.TotalBytes;
+            }
+            return sum;
+        }
 
         public static ScanResult MergeFolderScan(IEnumerable<CleanupGroup> displayedGroups, ScanResult update, string groupId)
         {
@@ -151,6 +200,7 @@ namespace CleanSystem
     internal sealed class CleanResult
     {
         public int Deleted;
+        public int DeletedDirectories;
         public int Skipped;
         public long Bytes;
         public bool Canceled;
@@ -163,7 +213,7 @@ namespace CleanSystem
         public static string Bytes(long value)
         {
             string[] units = { "B", "KB", "MB", "GB", "TB" };
-            double size = value; int index = 0;
+            double size = value < 0 ? 0 : value; int index = 0;
             while (size >= 1024 && index < units.Length - 1) { size /= 1024; index++; }
             return size.ToString(index == 0 ? "0" : "0.##", CultureInfo.GetCultureInfo("vi-VN")) + " " + units[index];
         }
@@ -221,6 +271,7 @@ namespace CleanSystem
         {
             foreach (string variable in variables)
             {
+                if (String.IsNullOrWhiteSpace(variable)) continue;
                 string value;
                 try { value = Environment.GetEnvironmentVariable(variable); }
                 catch (Exception) { continue; }
@@ -233,52 +284,105 @@ namespace CleanSystem
                 }
                 catch (Exception) { }
             }
-            return fallback;
+            return PathPolicy.Normalize(fallback);
         }
     }
 
     internal sealed class Cleaner
     {
-        private readonly List<CleanupGroup> definitions;
-        private readonly HashSet<string> allowedRoots;
+        private readonly object sync = new object();
+        private List<CleanupGroup> definitions;
+        private HashSet<string> allowedRoots;
+        private readonly bool requireCDrive;
+        private bool cliDiscoveryCompleted;
         private readonly Func<bool> javaIsActive;
+        private readonly Func<bool> dotnetIsActive;
         private readonly Func<bool> administrator;
-        private const int ScanLimit = 100000;
+        private const int CandidateLimit = 100000;
+        private const int MeasureLimit = 2000000;
 
         // Production roots cannot be supplied by the UI or command-line arguments.
-        public Cleaner(Func<bool> adminActivityProbe = null) : this(DefaultGroups(), null, adminActivityProbe, true) { }
-        internal Cleaner(IEnumerable<CleanupGroup> groups, Func<bool> javaActivityProbe = null, Func<bool> adminActivityProbe = null, bool requireCDrive = false)
+        public Cleaner(Func<bool> adminActivityProbe = null) : this(DefaultGroups(true), null, adminActivityProbe, true, true, null) { }
+        internal Cleaner(Func<bool> adminActivityProbe, bool deferCliDiscovery)
+            : this(DefaultGroups(!deferCliDiscovery), null, adminActivityProbe, true, !deferCliDiscovery, null) { }
+        internal Cleaner(IEnumerable<CleanupGroup> groups, Func<bool> javaActivityProbe = null, Func<bool> adminActivityProbe = null, bool requireCDrive = false, bool discoveryCompleted = true, Func<bool> dotnetActivityProbe = null)
         {
-            definitions = groups.ToList();
-            foreach (var group in definitions)
+            this.requireCDrive = requireCDrive;
+            this.cliDiscoveryCompleted = discoveryCompleted;
+            javaIsActive = javaActivityProbe ?? JavaMayBeActive;
+            dotnetIsActive = dotnetActivityProbe ?? DotnetMayBeActive;
+            administrator = adminActivityProbe ?? WindowsUpdateCache.IsAdministrator;
+            ApplyDefinitions(groups.ToList());
+        }
+
+        private void ApplyDefinitions(List<CleanupGroup> updated)
+        {
+            foreach (var group in updated)
             {
                 if (requireCDrive && !PathPolicy.IsOnC(group.Root)) group.Block("Ngoài ổ C · chỉ hiển thị, không quét");
                 group.DetectEnvironment();
             }
-            // Cleanup never receives a root from the UI: only reviewed, cleanable C roots can be deleted.
-            allowedRoots = new HashSet<string>(definitions
-                .Where(g => g.CanClean && (!requireCDrive || PathPolicy.IsOnC(g.Root))).Select(g => g.Root), StringComparer.OrdinalIgnoreCase);
-            javaIsActive = javaActivityProbe ?? JavaMayBeActive;
-            administrator = adminActivityProbe ?? WindowsUpdateCache.IsAdministrator;
+            lock (sync)
+            {
+                definitions = updated;
+                // Cleanup never receives a root from the UI: only reviewed, cleanable C roots can be deleted.
+                allowedRoots = new HashSet<string>(definitions
+                    .Where(g => g.CanClean && (!requireCDrive || PathPolicy.IsOnC(g.Root))).Select(g => g.Root), StringComparer.OrdinalIgnoreCase);
+            }
         }
+
+        // Complete slow CLI cache resolution asynchronously after UI startup so cold launch never blocks on child processes.
+        public bool CompleteCliDiscovery()
+        {
+            lock (sync) { if (cliDiscoveryCompleted) return false; }
+            var resolved = DefaultGroups(true);
+            bool changed = false;
+            lock (sync)
+            {
+                if (cliDiscoveryCompleted) return false;
+                if (resolved.Count != definitions.Count) changed = true;
+                else
+                {
+                    for (int i = 0; i < resolved.Count; i++)
+                    {
+                        if (!String.Equals(resolved[i].Id, definitions[i].Id, StringComparison.Ordinal) ||
+                            !String.Equals(resolved[i].Root, definitions[i].Root, StringComparison.OrdinalIgnoreCase))
+                        {
+                            changed = true; break;
+                        }
+                    }
+                }
+                cliDiscoveryCompleted = true;
+            }
+            ApplyDefinitions(resolved);
+            return changed;
+        }
+
         // Re-detect presence after the user installs a tool or creates a cache folder, without restarting.
         public void RefreshEnvironment()
         {
             ToolPresence.Reset();
-            foreach (var group in definitions) group.DetectEnvironment();
+            lock (sync)
+            {
+                foreach (var group in definitions) group.DetectEnvironment();
+            }
         }
+
         public List<CleanupGroup> NewGroups()
         {
-            return definitions.Select(g =>
+            lock (sync)
             {
-                var copy = new CleanupGroup(g.Id, g.Name, g.Description, g.Root, g.IsDeveloper, g.Rule, g.Guidance, g.Commands, g.DocumentationUrl, g.ActionOverride, g.RequiredToolOverride, g.Source);
-                copy.BlockedReason = g.BlockedReason; copy.Present = g.Present; copy.ToolPresent = g.ToolPresent;
-                return copy;
-            }).ToList();
+                return definitions.Select(g =>
+                {
+                    var copy = new CleanupGroup(g.Id, g.Name, g.Description, g.Root, g.IsDeveloper, g.Rule, g.Guidance, g.Commands, g.DocumentationUrl, g.ActionOverride, g.RequiredToolOverride, g.Source, g.OwnerGuard, g.ProtectedFromRecycle);
+                    copy.BlockedReason = g.BlockedReason; copy.Present = g.Present; copy.ToolPresent = g.ToolPresent;
+                    return copy;
+                }).ToList();
+            }
         }
-        private static List<CleanupGroup> DefaultGroups()
+
+        private static List<CleanupGroup> DefaultGroups(bool queryCliTools)
         {
-            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
@@ -288,75 +392,26 @@ namespace CleanSystem
                 new CleanupGroup("user-wer-archive", "Báo cáo lỗi đã lưu", "Báo cáo chẩn đoán cũ của tài khoản hiện tại", Path.Combine(local, @"Microsoft\Windows\WER\ReportArchive")),
                 new CleanupGroup("user-wer-queue", "Báo cáo lỗi đang chờ", "Có thể mất báo cáo chưa gửi · tùy chọn", Path.Combine(local, @"Microsoft\Windows\WER\ReportQueue")),
                 new CleanupGroup("system-wer-archive", "Báo cáo lỗi hệ thống", "Báo cáo chẩn đoán cũ trong ProgramData", Path.Combine(common, @"Microsoft\Windows\WER\ReportArchive")),
-                new CleanupGroup("system-wer-queue", "Báo cáo hệ thống đang chờ", "Có thể mất báo cáo chưa gửi · tùy chọn", Path.Combine(common, @"Microsoft\Windows\WER\ReportQueue"))
+                new CleanupGroup("system-wer-queue", "Báo cáo hệ thống đang chờ", "Có thể mất báo cáo chưa gửi · tùy chọn", Path.Combine(common, @"Microsoft\Windows\WER\ReportQueue")),
+                new CleanupGroup("d3d-shader-cache", "DirectX · Shader Cache", "Cache shader DirectX · tự tạo lại khi mở game/ứng dụng · tùy chọn", Path.Combine(local, "D3DSCache")),
+                new CleanupGroup("nvidia-dx-cache", "NVIDIA · DXCache", "Cache shader DirectX của NVIDIA · bỏ qua file đang mở · tùy chọn", Path.Combine(local, @"NVIDIA\DXCache")),
+                new CleanupGroup("nvidia-gl-cache", "NVIDIA · GLCache", "Cache shader OpenGL của NVIDIA · bỏ qua file đang mở · tùy chọn", Path.Combine(local, @"NVIDIA\GLCache")),
+                new CleanupGroup("amd-dx-cache", "AMD · DxCache", "Cache shader DirectX của AMD · bỏ qua file đang mở · tùy chọn", Path.Combine(local, @"AMD\DxCache")),
+                new CleanupGroup("user-crash-dumps", "Crash Dumps ứng dụng (.dmp)", "File dump lỗi ứng dụng trong AppData · tùy chọn", Path.Combine(local, "CrashDumps"))
             };
-            groups.AddRange(DeveloperGroups());
-            // Rows discovered on this machine (tool-reported caches and
-            // cache-like home folders). They are InspectOnly by construction,
-            // so discovery can only add measurement, never deletion or a
-            // command. Discovery runs once per Cleaner, not on every reset.
-            groups.AddRange(SystemDiscovery.DiscoverExtraGroups(user, groups.Select(g => g.Root)));
+            groups.AddRange(DynamicOtherDiscovery.DiscoverMachineGroups(queryCliTools));
             // System temp/report roots are only in scope on C:. A developer root that resolves to another
             // drive stays visible (blocked) instead of disappearing, so a custom cache is explained, not hidden.
             groups.RemoveAll(g => !g.IsDeveloper && !PathPolicy.IsOnC(g.Root));
             return groups;
         }
 
-        private static IEnumerable<CleanupGroup> DeveloperGroups()
-        {
-            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string gradle = RootResolution.Resolve(Path.Combine(user, ".gradle"), "GRADLE_USER_HOME");
-            // Ask Go itself first (`go env` honours GOMODCACHE/GOCACHE), then
-            // fall back to the variable and the default location. If Go is
-            // not installed, this is exactly the previous behaviour.
-            string goModules = SystemDiscovery.ResolveToolCache("go", "env GOMODCACHE", Path.Combine(user, @"go\pkg\mod"), "GOMODCACHE");
-            string goBuild = SystemDiscovery.ResolveToolCache("go", "env GOCACHE", Path.Combine(local, "go-build"), "GOCACHE");
-            string pubCache = RootResolution.Resolve(Path.Combine(local, @"Pub\Cache"), "PUB_CACHE");
-            string fvm = RootResolution.Resolve(Path.Combine(user, "fvm"), "FVM_CACHE_PATH");
-            string codex = RootResolution.Resolve(Path.Combine(user, ".codex"), "CODEX_HOME");
-            const string gradleDoc = "https://docs.gradle.org/current/userguide/directory_layout.html";
-            return new[] {
-                new CleanupGroup(WindowsUpdateCache.GroupId, "Windows Update · Download", "Cache cập nhật đã tải · cần quyền quản trị", WindowsUpdateCache.Root, true, CleanupRule.InspectOnly,
-                    WindowsUpdateCache.Guidance, WindowsUpdateCache.DisplayCommand(WindowsUpdateCache.Root), "https://learn.microsoft.com/en-us/troubleshoot/windows-client/installing-updates-features-roles/additional-resources-for-windows-update"),
-                new CleanupGroup("gradle-caches", "Gradle · caches", "Dọn cache sinh lại được; giữ dependency và lock", Path.Combine(gradle, "caches"), true, CleanupRule.GradleDerived,
-                    "Đóng Android Studio/IDE, dừng build và Gradle daemon trước khi dọn. Ứng dụng chỉ dọn file cũ trong build-cache-N, jars-N, transforms-N; giữ modules-2, metadata, lock và cấu hình. Lệnh PowerShell bên dưới là lựa chọn xóa toàn bộ thư mục caches, gồm cả dependency và metadata, không áp dụng ngưỡng tuổi file. Sau khi chạy, Gradle phải tạo lại cache và có thể tải lại dependency; build offline có thể không hoạt động. gradle.properties, wrapper và jdks nằm ngoài đích xóa. Trong dự án có Gradle Wrapper, dùng .\\gradlew.bat --stop; có thể cần dừng daemon của các phiên bản khác. Kiểm tra đường dẫn trước khi chạy; GRADLE_USER_HOME tùy chỉnh có thể nằm nơi khác.",
-                    "# PowerShell: dừng daemon trong dự án Gradle trước khi xóa\n# .\\gradlew.bat --stop\n" + FolderResetCommand(Path.Combine(gradle, "caches")), gradleDoc),
-                new CleanupGroup("gradle-daemon", "Gradle · daemon logs", "Chỉ dọn daemon-*.out.log; giữ registry.bin", Path.Combine(gradle, "daemon"), true, CleanupRule.GradleLogs,
-                    "Dừng Gradle daemon của các phiên bản đang dùng và đóng IDE trước khi dọn; có thể dùng .\\gradlew.bat --stop trong từng dự án. Nút dọn trong ứng dụng chỉ xóa log cũ, giữ registry.bin và lock. Lệnh PowerShell bên dưới xóa toàn bộ thư mục daemon, gồm log, registry và lock, không áp dụng ngưỡng tuổi file. Gradle tạo lại dữ liệu daemon khi chạy tiếp. Không tự dừng tiến trình; kiểm tra đường dẫn và chắc rằng build/daemon đã dừng trước khi chạy lệnh.",
-                    "# PowerShell: dừng daemon trong dự án Gradle trước khi xóa\n# .\\gradlew.bat --stop\n" + FolderResetCommand(Path.Combine(gradle, "daemon")), gradleDoc),
-                new CleanupGroup("go-modules", "Go · module cache", "Dùng go clean -modcache · không gồm mã nguồn go/src", goModules, true, CleanupRule.InspectOnly,
-                    "Đây là module cache ở vị trí mặc định, không phải toàn bộ thư mục go. File module thường chỉ đọc. Đóng build Go trước khi chạy. Nút Chạy lệnh dùng go clean -modcache và ghim GOMODCACHE vào đường dẫn hiển thị; Go sẽ cần tải lại dependency. Nếu từng sửa nguồn trong cache, sao lưu thay đổi trước.",
-                    "go env GOMODCACHE\ngo clean -modcache", "https://go.dev/ref/mod#module-cache"),
-                new CleanupGroup("go-build", "Go · build cache", "Dùng go clean -cache để dọn qua Go", goBuild, true, CleanupRule.InspectOnly,
-                    "Kiểm tra vị trí thực tế bằng go env GOCACHE. Nút Chạy lệnh dùng go clean -cache và ghim GOCACHE vào đường dẫn hiển thị. Build sau sẽ mất thêm thời gian. Không xóa thư mục go/bin hoặc go/src.",
-                    "go env GOCACHE\ngo clean -cache", "https://go.dev/cmd/go/"),
-                new CleanupGroup("maven-repository", "Maven · repository", "Có thể chứa artifact nội bộ chỉ lưu tại máy", Path.Combine(user, @".m2\repository"), true, CleanupRule.InspectOnly,
-                    "Không coi toàn bộ repository là dữ liệu có thể tải lại: mvn install có thể lưu artifact nội bộ chưa được publish. Nút Chạy lệnh thực hiện lựa chọn PowerShell xóa mọi nội dung repository, giữ thư mục gốc và .m2/settings.xml ở bên ngoài; cần xác nhận reset. Sao lưu artifact nội bộ trước khi chạy. Lệnh Maven tham khảo bên dưới là phương án khác: chạy trong dự án có pom.xml để purge dependency của dự án, không tự tải lại sau khi purge; không xóa toàn bộ repository.",
-                    "mvn dependency:purge-local-repository -DreResolve=false", "https://maven.apache.org/plugins/maven-dependency-plugin/examples/purging-local-repository.html"),
-                new CleanupGroup("pub-cache", "Flutter / Dart · Pub cache", "Dọn bằng Pub; công cụ global cũng có thể bị ảnh hưởng", pubCache, true, CleanupRule.InspectOnly,
-                    "Đóng Flutter/Dart và IDE trước khi chạy. Nút Chạy lệnh dùng flutter pub cache clean --force sau bước xác nhận, ghim PUB_CACHE vào đường dẫn hiển thị. Sau khi dọn có thể cần flutter pub get và kích hoạt lại công cụ global như FVM. Nếu đã sửa package trong cache, sao lưu trước. Đây không phải Flutter SDK.",
-                    "flutter pub cache clean", "https://dart.dev/tools/pub/cmd/pub-cache"),
-                new CleanupGroup("fvm-sdks", "FVM · Flutter SDK", "SDK đã cài · chọn phiên bản khi gỡ", fvm, true, CleanupRule.InspectOnly,
-                    "SDK không phải rác. Nút Chọn SDK / chạy liệt kê bản có trong fvm/versions để bạn chọn; sau xác nhận chạy fvm list rồi fvm remove cho đúng một phiên bản, ghim FVM_CACHE_PATH vào thư mục hiển thị. Kiểm tra .fvmrc của các dự án và bản global trước khi gỡ. Bản fork và cache tùy chỉnh cần quản lý bằng FVM. Không suy ra SDK chưa dùng từ tuổi file.",
-                    "fvm list\nfvm remove <version>", "https://fvm.app/documentation/guides/basic-commands"),
-                new CleanupGroup("generic-cache", ".cache · dữ liệu nhiều công cụ", "Reset mọi nội dung · kiểm tra dữ liệu cần giữ", Path.Combine(user, ".cache"), true, CleanupRule.InspectOnly,
-                    "Nút Chạy lệnh xóa toàn bộ nội dung .cache, giữ thư mục gốc. Xác định công cụ tạo dữ liệu và sao lưu phần cần giữ trước khi xác nhận reset; không phải mọi dữ liệu trong .cache đều có thể tải lại."),
-                new CleanupGroup("codex-data", ".codex · dữ liệu ứng dụng", "Reset dữ liệu · có thể mất cấu hình và lịch sử", codex, true, CleanupRule.InspectOnly,
-                    "Nút Chạy lệnh xóa toàn bộ nội dung .codex, giữ thư mục gốc. Có thể mất cấu hình, xác thực, lịch sử, skills, plugins, worktrees và kết quả công việc chưa lưu. Đóng Codex/ChatGPT và sao lưu trước khi xác nhận reset. Khi phát hiện ứng dụng đó còn chạy, runner từ chối lệnh.", "", "https://learn.chatgpt.com/docs/config-file/config-basic"),
-                new CleanupGroup("gemini-data", ".gemini · dữ liệu ứng dụng", "Reset dữ liệu · có thể mất cấu hình và phiên làm việc", Path.Combine(user, ".gemini"), true, CleanupRule.InspectOnly,
-                    "Nút Chạy lệnh xóa toàn bộ nội dung .gemini, giữ thư mục gốc. Có thể mất cấu hình, xác thực và phiên làm việc. Đóng Gemini, kiểm tra dữ liệu cần giữ và sao lưu trước khi xác nhận reset."),
-                new CleanupGroup("gitnexus-data", ".gitnexus · dữ liệu công cụ", "Xóa toàn bộ qua PowerShell · xem Cách dọn", Path.Combine(user, ".gitnexus"), true, CleanupRule.InspectOnly,
-                    "Đường dẫn đang thống kê là .gitnexus trong thư mục tài khoản, không phải .gitnexus của một dự án. Dừng GitNexus server/MCP và các tác vụ index trước khi chạy. Nút Chạy lệnh xóa vĩnh viễn toàn bộ thư mục, gồm indexes, registry.json và mọi dữ liệu khác bên trong; cần lập chỉ mục/đăng ký lại khi dùng tiếp. Kiểm tra và sao lưu dữ liệu cần giữ trước khi xác nhận. Lệnh Remove-Item -Recurse -Force .gitnexus dùng đường dẫn tương đối; runner dùng đường dẫn tuyệt đối hiển thị tại đây. Để chỉ dọn index của một dự án, đối chiếu gitnexus clean trong đúng dự án.",
-                    FolderResetCommand(Path.Combine(user, ".gitnexus")), "https://github.com/abhigyanpatwari/GitNexus/blob/main/gitnexus/src/cli/clean.ts"),
-                new CleanupGroup("vscode-extensions", "VS Code · extensions", "Tiện ích đã cài · gỡ trong Extensions", Path.Combine(user, @".vscode\extensions"), true, CleanupRule.InspectOnly,
-                    "Mở VS Code, vào Extensions (Ctrl+Shift+X), chọn tiện ích không dùng rồi Uninstall. Không xóa hàng loạt thư mục extensions."),
-                new CleanupGroup("cursor-extensions", "Cursor · extensions", "Tiện ích đã cài · gỡ trong Extensions", Path.Combine(user, @".cursor\extensions"), true, CleanupRule.InspectOnly,
-                    "Mở Cursor, vào Extensions (Ctrl+Shift+X), chọn tiện ích không dùng rồi Uninstall. Không xóa toàn bộ .cursor hoặc extensions.")
-            };
-        }
+        internal static readonly string[] AllowedSystemSuffixes = {
+            @"\Temp", @"\WER\ReportArchive", @"\WER\ReportQueue",
+            @"\D3DSCache", @"\NVIDIA\DXCache", @"\NVIDIA\GLCache", @"\AMD\DxCache", @"\CrashDumps"
+        };
 
-        private static string FolderResetCommand(string root)
+        internal static string FolderResetCommand(string root)
         {
             string quoted = "'" + PathPolicy.Normalize(root).Replace("'", "''") + "'";
             // This is displayed/copied only. Validate the absolute target before the manual recursive delete.
@@ -383,11 +438,63 @@ namespace CleanSystem
             if (group.Rule == CleanupRule.GradleDerived)
                 return Regex.IsMatch(relative, @"^(build-cache|jars|transforms)-\d+\\", RegexOptions.IgnoreCase) &&
                     !path.EndsWith(".lock", StringComparison.OrdinalIgnoreCase) && !Path.GetFileName(path).Equals("CACHEDIR.TAG", StringComparison.OrdinalIgnoreCase);
+            if (group.Rule == CleanupRule.SafeCacheFolder)
+                return !IsLockOrTagFile(path);
+            if (group.Rule == CleanupRule.BrowserSubcaches)
+                return OtherRecipeCatalog.MatchesBrowserSubcache(group.Root, path);
+            if (group.Rule == CleanupRule.SafeSubcaches)
+                return OtherRecipeCatalog.MatchesSafeSubcache(group.Id, group.Root, path);
             return true;
         }
+
+        internal static bool IsLockOrTagFile(string path)
+        {
+            string name = Path.GetFileName(path);
+            return path.EndsWith(".lock", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("lock", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("CACHEDIR.TAG", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool IsOwnerBusy(CleanupGroup group, out string busyState, out string busyError)
+        {
+            busyState = null;
+            busyError = null;
+            if (group == null || !group.IsDeveloper) return false;
+            if (String.Equals(group.OwnerGuard, "java", StringComparison.OrdinalIgnoreCase) ||
+                group.Rule == CleanupRule.GradleDerived || group.Rule == CleanupRule.GradleLogs)
+            {
+                if (javaIsActive())
+                {
+                    busyState = "Chưa dọn được · Java/Gradle đang chạy";
+                    busyError = "Java/Gradle đang chạy. Đóng IDE và dừng daemon, sau đó quét lại.";
+                    return true;
+                }
+            }
+            else if (String.Equals(group.OwnerGuard, "dotnet", StringComparison.OrdinalIgnoreCase))
+            {
+                if (dotnetIsActive())
+                {
+                    busyState = "Chưa dọn được · VS/.NET đang chạy";
+                    busyError = "Visual Studio / MSBuild / dotnet đang chạy. Đóng IDE và dừng build trước khi dọn.";
+                    return true;
+                }
+            }
+            return false;
+        }
+
         internal static bool JavaMayBeActive()
         {
-            foreach (string name in new[] { "java", "javaw", "gradle", "studio64" })
+            return AnyProcessActive("java", "javaw", "gradle", "studio64");
+        }
+
+        internal static bool DotnetMayBeActive()
+        {
+            return AnyProcessActive("devenv", "MSBuild", "dotnet", "rider64");
+        }
+
+        internal static bool AnyProcessActive(params string[] names)
+        {
+            foreach (string name in names)
             {
                 var processes = Process.GetProcessesByName(name);
                 bool active = processes.Length > 0;
@@ -419,7 +526,10 @@ namespace CleanSystem
                 int skippedBefore = result.Skipped;
                 int groupInspected = 0;
                 bool limited = false;
-                bool javaActive = group.IsDeveloper && group.CanClean && javaIsActive();
+                string busyState = null; string busyError = null;
+                bool ownerBusy = group.CanClean && IsOwnerBusy(group, out busyState, out busyError);
+                // InspectOnly/inventory groups do not allocate FileCandidate objects, so they can safely count up to MeasureLimit.
+                int entryLimit = (group.CanClean && !ownerBusy) ? CandidateLimit : MeasureLimit;
                 try
                 {
                     if (PathPolicy.HasLinkedAncestor(group.Root)) { group.State = "Bỏ qua thư mục liên kết"; group.Partial = true; result.Skipped++; continue; }
@@ -429,25 +539,24 @@ namespace CleanSystem
                         string directory = pending.Pop();
                         try
                         {
-                            if (PathPolicy.HasLinkedAncestor(directory)) { result.Skipped++; group.Partial = true; continue; }
-                            // Lazy enumeration and a hard limit keep memory bounded in huge Temp folders.
-                            foreach (string ioEntry in Directory.EnumerateFileSystemEntries(PathPolicy.IOPath(directory)))
+                            // Ancestors above group.Root were verified once, and ReparsePoint children are never pushed;
+                            // a single attribute check on directory itself catches mid-scan directory-to-junction swaps.
+                            if ((File.GetAttributes(PathPolicy.IOPath(directory)) & FileAttributes.ReparsePoint) != 0) { result.Skipped++; group.Partial = true; continue; }
+                            foreach (NativeFiles.DirectoryEntry found in NativeFiles.EnumerateEntries(directory))
                             {
-                                string entry = PathPolicy.DisplayPath(ioEntry);
                                 if (token.IsCancellationRequested) break;
-                                if (groupInspected >= ScanLimit) { limited = true; result.Limited = true; break; }
+                                if (groupInspected >= entryLimit || group.Files.Count >= CandidateLimit) { limited = true; result.Limited = true; break; }
                                 result.Inspected++; groupInspected++;
                                 try
                                 {
-                                    FileAttributes attributes = File.GetAttributes(ioEntry);
+                                    FileAttributes attributes = found.Attributes;
                                     if ((attributes & FileAttributes.ReparsePoint) != 0) { result.Skipped++; group.Partial = true; continue; }
-                                    if ((attributes & FileAttributes.Directory) != 0) { pending.Push(entry); continue; }
-                                    var info = new FileInfo(ioEntry);
-                                    group.TotalBytes += info.Length; group.TotalCount++;
-                                    if (!group.CanClean || javaActive || !MatchesRule(group, entry)) continue;
+                                    if ((attributes & FileAttributes.Directory) != 0) { pending.Push(found.FullPath); continue; }
+                                    group.TotalBytes += found.Length; group.TotalCount++;
+                                    if (!group.CanClean || ownerBusy || !MatchesRule(group, found.FullPath)) continue;
                                     if (UnsafeAttributes(attributes)) { result.Skipped++; continue; }
-                                    if (info.LastWriteTimeUtc > result.CutoffUtc || info.CreationTimeUtc > result.CutoffUtc) { result.Skipped++; group.AgeSkippedCount++; group.AgeSkippedBytes += info.Length; continue; }
-                                    FileCandidate file = NativeFiles.Snapshot(entry, group.Root, group.Name, false);
+                                    if (found.LastWriteUtc > result.CutoffUtc || found.CreatedUtc > result.CutoffUtc) { result.Skipped++; group.AgeSkippedCount++; group.AgeSkippedBytes += found.Length; continue; }
+                                    FileCandidate file = NativeFiles.Snapshot(found.FullPath, group.Root, group.Name, false);
                                     if (file.LastWriteUtc > result.CutoffUtc || file.CreatedUtc > result.CutoffUtc) { result.Skipped++; group.AgeSkippedCount++; group.AgeSkippedBytes += file.Length; continue; }
                                     file.ScanCutoffUtc = result.CutoffUtc;
                                     group.Files.Add(file);
@@ -459,7 +568,7 @@ namespace CleanSystem
                         catch (Exception e) { if (!ExpectedFileError(e)) throw; result.Skipped++; group.Partial = true; }
                     }
                     group.Partial = group.Partial || limited || token.IsCancellationRequested;
-                    group.State = limited ? "Quét một phần (giới hạn)" : token.IsCancellationRequested ? "Đã dừng" : javaActive ? "Chưa dọn được · Java/Gradle đang chạy" : !group.CanClean ? "Chỉ thống kê · xem Cách dọn" : result.Skipped > skippedBefore ? "Đã quét · có mục bỏ qua" : "Đã quét";
+                    group.State = limited ? "Quét một phần (giới hạn)" : token.IsCancellationRequested ? "Đã dừng" : ownerBusy ? busyState : !group.CanClean ? "Chỉ thống kê · xem Cách dọn" : result.Skipped > skippedBefore ? "Đã quét · có mục bỏ qua" : "Đã quét";
                 }
                 catch (Exception e) { if (!ExpectedFileError(e)) throw; group.State = "Không truy cập được"; group.Partial = true; result.Skipped++; }
             }
@@ -467,9 +576,16 @@ namespace CleanSystem
             return result;
         }
 
-        public CleanResult Clean(IList<FileCandidate> files, DateTime cutoffUtc, string logDirectory, CancellationToken token, Action<int> progress)
+        public CleanResult Clean(IList<FileCandidate> files, DateTime cutoffUtc, string logDirectory, CancellationToken token, Action<int> progress, bool removeEmptyDirectories = false, IEnumerable<string> emptyDirectoryRoots = null)
         {
             var result = new CleanResult();
+            List<CleanupGroup> snapshotDefinitions;
+            HashSet<string> snapshotAllowedRoots;
+            lock (sync)
+            {
+                snapshotDefinitions = definitions.ToList();
+                snapshotAllowedRoots = new HashSet<string>(allowedRoots, StringComparer.OrdinalIgnoreCase);
+            }
             try
             {
                 Directory.CreateDirectory(logDirectory);
@@ -480,17 +596,19 @@ namespace CleanSystem
                 {
                     writer.AutoFlush = true;
                     writer.WriteLine("time_utc\taction\tbytes\tpath\tdetail");
-                    WriteLog(writer, "BEGIN", 0, "", "cutoff_utc=" + cutoffUtc.ToString("o") + "; planned=" + files.Count);
+                    WriteLog(writer, "BEGIN", 0, "", "cutoff_utc=" + cutoffUtc.ToString("o") + "; planned=" + files.Count + "; empty_dirs=" + removeEmptyDirectories);
                     var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     int processed = 0;
                     foreach (var file in files)
                     {
                         if (token.IsCancellationRequested) { result.Canceled = true; break; }
+                        if (!file.Included) { processed++; continue; }
                         string error = null;
-                        CleanupGroup policy = definitions.FirstOrDefault(g => String.Equals(g.Root, file.Root, StringComparison.OrdinalIgnoreCase));
-                        if (!allowedRoots.Contains(file.Root) || !PathPolicy.IsWithin(file.Path, file.Root)) error = "Ngoài phạm vi cho phép.";
+                        string busyState; string busyError;
+                        CleanupGroup policy = snapshotDefinitions.FirstOrDefault(g => String.Equals(g.Root, file.Root, StringComparison.OrdinalIgnoreCase));
+                        if (!snapshotAllowedRoots.Contains(file.Root) || !PathPolicy.IsWithin(file.Path, file.Root)) error = "Ngoài phạm vi cho phép.";
                         else if (policy == null || !MatchesRule(policy, file.Path)) error = "Mục này chỉ được thống kê hoặc không thuộc loại file được dọn.";
-                        else if (policy.IsDeveloper && javaIsActive()) error = "Java/Gradle đang chạy. Đóng IDE và dừng daemon, sau đó quét lại.";
+                        else if (IsOwnerBusy(policy, out busyState, out busyError)) error = busyError;
                         else if (!seen.Add(PathPolicy.Normalize(file.Path))) error = "File trùng lặp.";
                         else
                         {
@@ -508,12 +626,75 @@ namespace CleanSystem
                         processed++;
                         if (progress != null && (processed % 25 == 0 || processed == files.Count)) progress(processed);
                     }
-                    WriteLog(writer, "END", result.Bytes, "", "deleted=" + result.Deleted + "; skipped=" + result.Skipped + "; canceled=" + result.Canceled);
+                    if (removeEmptyDirectories && !result.Canceled)
+                    {
+                        var rootsToPrune = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var file in files) if (file.Included && !String.IsNullOrEmpty(file.Root)) rootsToPrune.Add(PathPolicy.Normalize(file.Root));
+                        if (emptyDirectoryRoots != null)
+                            foreach (string extraRoot in emptyDirectoryRoots) if (!String.IsNullOrWhiteSpace(extraRoot)) rootsToPrune.Add(PathPolicy.Normalize(extraRoot));
+                        foreach (string root in rootsToPrune)
+                        {
+                            if (token.IsCancellationRequested) { result.Canceled = true; break; }
+                            CleanupGroup policy = snapshotDefinitions.FirstOrDefault(g => String.Equals(g.Root, root, StringComparison.OrdinalIgnoreCase));
+                            if (policy == null || policy.IsDeveloper || policy.Rule != CleanupRule.Temporary || !snapshotAllowedRoots.Contains(root)) continue;
+                            PruneEmptySubdirectories(root, writer, stream, result, token);
+                        }
+                    }
+                    WriteLog(writer, "END", result.Bytes, "", "deleted=" + result.Deleted + "; deleted_dirs=" + result.DeletedDirectories + "; skipped=" + result.Skipped + "; canceled=" + result.Canceled);
                     stream.Flush(true);
                 }
             }
             catch (Exception e) { result.Error = "Đã dừng dọn dẹp: " + e.Message; }
             return result;
+        }
+
+        private static void PruneEmptySubdirectories(string root, StreamWriter writer, FileStream stream, CleanResult result, CancellationToken token)
+        {
+            try
+            {
+                if (!Directory.Exists(root) || PathPolicy.HasLinkedAncestor(root)) return;
+                var visited = new List<string>();
+                var pending = new Stack<string>();
+                pending.Push(root);
+                while (pending.Count > 0 && !token.IsCancellationRequested && visited.Count < CandidateLimit)
+                {
+                    string current = pending.Pop();
+                    try
+                    {
+                        foreach (NativeFiles.DirectoryEntry entry in NativeFiles.EnumerateEntries(current))
+                        {
+                            if (token.IsCancellationRequested) break;
+                            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            if ((entry.Attributes & FileAttributes.Directory) != 0)
+                            {
+                                visited.Add(entry.FullPath);
+                                pending.Push(entry.FullPath);
+                            }
+                        }
+                    }
+                    catch (Exception e) { if (!ExpectedFileError(e)) throw; }
+                }
+                // Bottom-up order: deepest subdirectories first, never touching root itself.
+                for (int i = visited.Count - 1; i >= 0 && !token.IsCancellationRequested; i--)
+                {
+                    string dir = visited[i];
+                    if (!PathPolicy.IsWithin(dir, root)) continue;
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(PathPolicy.IOPath(dir));
+                        if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.System | FileAttributes.ReadOnly)) != 0) continue;
+                        if (PathPolicy.HasLinkedAncestor(dir)) continue;
+                        if (NativeFiles.TryRemoveEmptyDirectory(dir))
+                        {
+                            result.DeletedDirectories++;
+                            WriteLog(writer, "DELETED_DIR", 0, dir, "");
+                            stream.Flush(true);
+                        }
+                    }
+                    catch (Exception e) { if (!ExpectedFileError(e)) throw; }
+                }
+            }
+            catch (Exception e) { if (!ExpectedFileError(e)) throw; }
         }
 
         internal static bool UnsafeAttributes(FileAttributes attributes)
@@ -533,8 +714,19 @@ namespace CleanSystem
 
     internal static class NativeFiles
     {
+        internal struct DirectoryEntry
+        {
+            public string FullPath;
+            public string Name;
+            public FileAttributes Attributes;
+            public long Length;
+            public DateTime CreatedUtc;
+            public DateTime LastWriteUtc;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct FileTime { public uint Low; public uint High; }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct FileInformation
         {
@@ -542,6 +734,30 @@ namespace CleanSystem
             public FileTime Creation, Access, Write;
             public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Win32FindData
+        {
+            public FileAttributes FileAttributes;
+            public FileTime CreationTime;
+            public FileTime LastAccessTime;
+            public FileTime LastWriteTime;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint Reserved0;
+            public uint Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string FileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string AlternateFileName;
+        }
+
+        private sealed class SafeFindHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            private SafeFindHandle() : base(true) { }
+            protected override bool ReleaseHandle() { return FindClose(handle); }
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateFile(string path, uint access, uint sharing, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -550,6 +766,72 @@ namespace CleanSystem
         private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, byte[] information, uint size);
+        [DllImport("kernel32.dll", EntryPoint = "FindFirstFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFindHandle FindFirstFileEx(string fileName, int infoLevelId, out Win32FindData data, int searchOp, IntPtr searchFilter, int additionalFlags);
+        [DllImport("kernel32.dll", EntryPoint = "FindNextFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFile(SafeFindHandle handle, out Win32FindData data);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr handle);
+        [DllImport("kernel32.dll", EntryPoint = "RemoveDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool RemoveDirectoryNative(string path);
+        [DllImport("kernel32.dll", EntryPoint = "DeleteFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileNative(string path);
+
+        // Single-pass kernel directory enumeration (FindExInfoBasic=1, FIND_FIRST_EX_LARGE_FETCH=2)
+        // avoids 3 separate Win32 metadata calls per entry.
+        internal static IEnumerable<DirectoryEntry> EnumerateEntries(string directory)
+        {
+            string normalized = PathPolicy.Normalize(directory);
+            string pattern = PathPolicy.IOPath(normalized).TrimEnd('\\') + @"\*";
+            Win32FindData data;
+            using (SafeFindHandle find = FindFirstFileEx(pattern, 1, out data, 0, IntPtr.Zero, 2))
+            {
+                if (find.IsInvalid)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 2 || error == 18) yield break;
+                    throw new Win32Exception(error);
+                }
+                do
+                {
+                    string name = data.FileName;
+                    if (String.IsNullOrEmpty(name) || name == "." || name == "..") continue;
+                    yield return new DirectoryEntry {
+                        Name = name,
+                        FullPath = Path.Combine(normalized, name),
+                        Attributes = data.FileAttributes,
+                        Length = (long)(((ulong)data.FileSizeHigh << 32) | data.FileSizeLow),
+                        CreatedUtc = ToDateTimeSafe(data.CreationTime),
+                        LastWriteUtc = ToDateTimeSafe(data.LastWriteTime)
+                    };
+                }
+                while (FindNextFile(find, out data));
+                int lastError = Marshal.GetLastWin32Error();
+                if (lastError != 0 && lastError != 18) throw new Win32Exception(lastError);
+            }
+        }
+
+        internal static bool TryRemoveEmptyDirectory(string directory)
+        {
+            return RemoveDirectoryNative(PathPolicy.IOPath(directory));
+        }
+
+        internal static void RemoveEmptyOrReparseDirectory(string directory)
+        {
+            if (!RemoveDirectoryNative(PathPolicy.IOPath(directory)))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        internal static void DeleteFileOrLink(string filePath)
+        {
+            if (!DeleteFileNative(PathPolicy.IOPath(filePath)))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        internal static bool IsUnsafeHandleMetadata(uint attributes, uint links)
+        {
+            return Cleaner.UnsafeAttributes((FileAttributes)attributes) || links != 1;
+        }
 
         private static SafeFileHandle Open(string path, bool deleting)
         {
@@ -566,7 +848,7 @@ namespace CleanSystem
         {
             FileInformation info;
             if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (Cleaner.UnsafeAttributes((FileAttributes)info.Attributes) || info.Links != 1) throw new IOException("Bỏ qua file được bảo vệ hoặc có liên kết.");
+            if (IsUnsafeHandleMetadata(info.Attributes, info.Links)) throw new IOException("Bỏ qua file được bảo vệ hoặc có liên kết.");
             var buffer = new StringBuilder(32768);
             uint count = GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Capacity, 0);
             if (count == 0 || count >= buffer.Capacity) throw new IOException("Không xác minh được đường dẫn thực tế.");
@@ -582,6 +864,11 @@ namespace CleanSystem
             };
         }
         private static DateTime ToDateTime(FileTime time) { return DateTime.FromFileTimeUtc((long)(((ulong)time.High << 32) | time.Low)); }
+        private static DateTime ToDateTimeSafe(FileTime time)
+        {
+            long raw = (long)(((ulong)time.High << 32) | time.Low);
+            return raw <= 0 ? DateTime.MinValue : DateTime.FromFileTimeUtc(raw);
+        }
         public static void DeleteUnchanged(FileCandidate expected, DateTime cutoffUtc)
         {
             if (PathPolicy.HasLinkedAncestor(expected.Path)) throw new IOException("Bỏ qua đường dẫn liên kết.");

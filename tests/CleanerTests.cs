@@ -48,10 +48,13 @@ internal static class CleanerTests
             Run("unknown or wrong-mode folder ids never trigger a full scan", TestInvalidFolderScan);
             Run("successive folder scans preserve other results and replace only the target", TestMergeFolderScans);
             Run("canceling a folder rescan clears only that folder's cleanup candidates", TestCanceledFolderRescan);
+            Run("per-file exclusion and empty subdirectory pruning preserve roots and non-empty folders", TestExclusionAndEmptyDirs);
+            Run("deferred CLI discovery and non-overlapping measured byte totals stay consistent", TestDeferredDiscoveryAndTotals);
             DiscoveryTests.RunAll(sandbox, Run);
             CommandTests.RunAll(sandbox, Run);
             RecycleBinTests.RunAll(sandbox, Run);
             WindowsUpdateTests.RunAll(sandbox, Run);
+            WorkspaceTests.RunAll(sandbox, Run);
             Console.WriteLine("PASS: " + passed + " tests. Fixtures retained at " + sandbox);
             return 0;
         }
@@ -158,9 +161,14 @@ internal static class CleanerTests
     {
         string root = Folder("protected"); string readOnly = OldFile(root, "readonly.tmp"); File.SetAttributes(readOnly, FileAttributes.ReadOnly);
         string hard = OldFile(root, "hard.tmp"); string link = Path.Combine(root, "hard-link.tmp");
-        Assert(CreateHardLink(link, hard, IntPtr.Zero), "Could not create test hard link: " + Marshal.GetLastWin32Error());
+        Assert(NativeFiles.IsUnsafeHandleMetadata(0, 2) && !NativeFiles.IsUnsafeHandleMetadata(0, 1), "Hard-link count check broken.");
+        bool createdHardLink = CreateHardLink(link, hard, IntPtr.Zero);
+        int hardLinkError = createdHardLink ? 0 : Marshal.GetLastWin32Error();
+        if (!createdHardLink && hardLinkError != 5)
+            throw new Exception("Could not create test hard link: " + hardLinkError);
+        if (!createdHardLink) File.Delete(hard);
         var scan = Scan(Engine(root));
-        Assert(scan.Groups[0].Count == 0 && File.Exists(hard) && File.Exists(link) && File.Exists(readOnly), "Protected files were included.");
+        Assert(scan.Groups[0].Count == 0 && File.Exists(readOnly) && (!createdHardLink || (File.Exists(hard) && File.Exists(link))), "Protected files were included.");
         string afterScan = OldFile(root, "readonly-after-scan.tmp"); var engine = Engine(root); scan = Scan(engine);
         File.SetAttributes(afterScan, FileAttributes.ReadOnly);
         var result = Clean(engine, scan, "logs-protected"); Assert(result.Deleted == 0 && File.Exists(afterScan), "Read-only change ignored.");
@@ -211,11 +219,19 @@ internal static class CleanerTests
             Assert(PathPolicy.IsOnC(group.Root) || group.BlockedReason != null, "Production root outside C without a block.");
             Assert(!(group.BlockedReason != null && (group.CanClean || group.Selected)), "Blocked root stayed cleanable or selected.");
             if (!group.IsDeveloper)
-                Assert(group.Root.EndsWith("\\Temp", StringComparison.OrdinalIgnoreCase) || group.Root.EndsWith("\\WER\\ReportArchive", StringComparison.OrdinalIgnoreCase) || group.Root.EndsWith("\\WER\\ReportQueue", StringComparison.OrdinalIgnoreCase), "Broad production root.");
+            {
+                Assert(Cleaner.AllowedSystemSuffixes.Any(suffix => group.Root.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)), "Broad production root: " + group.Root);
+                Assert(group.Selected == (group.Id == "user-temp" || group.Id == "windows-temp"), "Unexpected default selection for system group: " + group.Id);
+            }
             else
             {
                 Assert(!group.Selected, "Developer data selected by default.");
-                Assert(!group.CanClean || group.Rule == CleanupRule.GradleDerived || group.Rule == CleanupRule.GradleLogs, "Unreviewed developer data may be deleted.");
+                Assert(group.BlockedReason != null || group.Id == WindowsUpdateCache.GroupId || Directory.Exists(group.Root),
+                    "Phantom Other group does not exist on this machine: " + group.Id + " -> " + group.Root);
+                Assert(!group.CanClean || group.Rule == CleanupRule.GradleDerived || group.Rule == CleanupRule.GradleLogs ||
+                    group.Rule == CleanupRule.SafeCacheFolder || group.Rule == CleanupRule.SafeSubcaches || group.Rule == CleanupRule.BrowserSubcaches,
+                    "Unexpected cleanable rule on Other group: " + group.Id);
+                Assert(!group.ProtectedFromRecycle || !group.CanRecycle, "Protected group stayed recyclable: " + group.Id);
             }
         }
     }
@@ -382,5 +398,44 @@ internal static class CleanerTests
         Assert(!combined.Canceled && combined.Groups[0].Count == 1 && combined.Groups[1].Count == 0, "Canceled target revived candidates or invalidated a completed sibling.");
         var cleaned = Clean(engine, combined, "logs-canceled-folder");
         Assert(cleaned.Deleted == 1 && File.Exists(secondFile), "Canceled folder's candidate was deleted.");
+    }
+    private static void TestExclusionAndEmptyDirs()
+    {
+        string root = Folder("exclude-and-empty-dirs");
+        string deleteMe = OldFile(root, @"emptied\nested\delete.tmp");
+        string keepMe = OldFile(root, @"kept-dir\keep.tmp");
+        string alreadyEmpty = Path.Combine(root, @"already-empty\deep");
+        Directory.CreateDirectory(alreadyEmpty);
+        var engine = Engine(root);
+        var scan = Scan(engine);
+        Assert(scan.Groups[0].Count == 2, "Expected two candidates before exclusion.");
+        scan.Groups[0].Files.Single(f => f.Path == keepMe).Included = false;
+        Assert(scan.Groups[0].Count == 1 && scan.Groups[0].Bytes == new FileInfo(deleteMe).Length, "Excluding file did not update group Count/Bytes.");
+        var result = engine.Clean(scan.Groups[0].Files, scan.CutoffUtc, Path.Combine(sandbox, "logs-empty-dirs"), CancellationToken.None, null, true, new[] { root });
+        Assert(result.Error == null && result.Deleted == 1 && result.DeletedDirectories == 4 && !File.Exists(deleteMe) && File.Exists(keepMe),
+            "Exclusion or empty directory pruning failed: deleted=" + result.Deleted + " dirs=" + result.DeletedDirectories + " err=" + result.Error);
+        Assert(Directory.Exists(root) && !Directory.Exists(Path.Combine(root, "emptied")) && !Directory.Exists(Path.Combine(root, "already-empty")) && Directory.Exists(Path.Combine(root, "kept-dir")),
+            "Root was removed or non-empty directory was removed.");
+    }
+    private static void TestDeferredDiscoveryAndTotals()
+    {
+        var deferred = new Cleaner(null, true);
+        var devGroups = deferred.NewGroups().Where(g => g.IsDeveloper).ToList();
+        Assert(devGroups.Any(g => g.Id == WindowsUpdateCache.GroupId), "Windows Update group missing from deferred discovery.");
+        Assert(devGroups.Where(g => g.Id != WindowsUpdateCache.GroupId && g.BlockedReason == null).All(g => Directory.Exists(g.Root)),
+            "Deferred discovery emitted phantom non-existent folders.");
+        string parent = Folder("nested-parent");
+        string child = Path.Combine(parent, "huggingface"); Directory.CreateDirectory(child);
+        File.WriteAllText(Path.Combine(parent, "root.bin"), "1234");
+        File.WriteAllText(Path.Combine(child, "model.bin"), "1234567890");
+        var engine = new Cleaner(new[] {
+            new CleanupGroup("generic-cache", "Parent", "", parent, true, CleanupRule.InspectOnly),
+            new CleanupGroup("huggingface-cache", "Child", "", child, true, CleanupRule.InspectOnly)
+        });
+        var scan = engine.Scan(0, CancellationToken.None, null, true);
+        Assert(scan.Groups[0].TotalBytes == 14 && scan.Groups[1].TotalBytes == 10 && scan.NonOverlappingMeasuredBytes() == 14,
+            "Nested measured root was double-counted in NonOverlappingMeasuredBytes.");
+        Assert(scan.Groups[0].SortableTotalBytes == 14 && new CleanupGroup("unmeasured", "U", "", parent, true, CleanupRule.InspectOnly).SortableTotalBytes == -1L,
+            "SortableTotalBytes did not distinguish measured from unmeasured rows.");
     }
 }

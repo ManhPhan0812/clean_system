@@ -36,15 +36,17 @@ internal static class CommandTests
         });
         run("canceling command stops a child process before returning", TestCancellation);
         run("FVM selection rejects traversal and all-version flags", TestFvmSelection);
-        run("active Java and Codex block respective reset commands", TestActiveOwners);
+        run("active Java, Codex and .NET build processes block respective commands", TestActiveOwners);
         run("missing CLI is reported before execution", TestMissingTool);
+        run("new developer CLI cache commands pin their respective environment variables", TestNewDeveloperCliPinning);
+        run("browser automation cache reset clears contents while preserving root", TestBrowserCacheClear);
     }
     private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
     private static string Folder(string name) { string path = Path.Combine(sandbox, name); Directory.CreateDirectory(path); return path; }
     private static CleanupGroup Group(string id, string root) { return new CleanupGroup(id, id, "", root, true, CleanupRule.InspectOnly); }
-    private static CommandRunner Runner(CleanupGroup group, string tool = null, bool java = false, bool codex = false)
+    private static CommandRunner Runner(CleanupGroup group, string tool = null, bool java = false, bool codex = false, bool dotnet = false)
     {
-        return new CommandRunner(new[] { group }, false, name => tool, () => java, () => codex);
+        return new CommandRunner(new[] { group }, false, name => tool, () => java, () => codex, null, () => dotnet);
     }
     private static CommandResult Run(CommandRunner runner, string id, string logName)
     {
@@ -176,12 +178,52 @@ internal static class CommandTests
     }
     private static void TestActiveOwners()
     {
-        foreach (string id in new[] { "gradle-caches", "codex-data" })
+        foreach (string id in new[] { "gradle-caches", "codex-data", "nuget-http-cache", "nuget-global-packages" })
         {
             string root = Folder("busy-" + id); string keep = Path.Combine(root, "keep.txt"); File.WriteAllText(keep, "keep");
-            var runner = Runner(Group(id, root), null, true, true);
+            string fakeTool = id.StartsWith("nuget-") ? Tool("dotnet-busy", "exit /b 0\r\n") : null;
+            var runner = Runner(Group(id, root), fakeTool, true, true, true);
             var result = Run(runner, id, "logs-busy-" + id);
-            Assert(result.Error != null && File.Exists(keep) && result.LogPath == null, "Active owner did not block reset.");
+            Assert(result.Error != null && File.Exists(keep) && result.LogPath == null, "Active owner did not block reset: " + id);
+        }
+    }
+    private static void TestNewDeveloperCliPinning()
+    {
+        var specs = new[] {
+            new { Id = "npm-cache", Env = "npm_config_cache", Arg = "cache clean --force" },
+            new { Id = "pnpm-store", Env = "NPM_CONFIG_STORE_DIR", Arg = "store prune" },
+            new { Id = "yarn-cache", Env = "YARN_CACHE_FOLDER", Arg = "cache clean" },
+            new { Id = "bun-cache", Env = "BUN_INSTALL_CACHE_DIR", Arg = "pm cache rm" },
+            new { Id = "deno-cache", Env = "DENO_DIR", Arg = "clean" },
+            new { Id = "pip-cache", Env = "PIP_CACHE_DIR", Arg = "cache purge" },
+            new { Id = "uv-cache", Env = "UV_CACHE_DIR", Arg = "cache clean" },
+            new { Id = "conda-pkgs", Env = "CONDA_PKGS_DIRS", Arg = "clean --all --yes" },
+            new { Id = "composer-cache", Env = "COMPOSER_CACHE_DIR", Arg = "clear-cache --no-interaction" },
+            new { Id = "nuget-http-cache", Env = "NUGET_HTTP_CACHE_PATH", Arg = "nuget locals http-cache --clear" },
+            new { Id = "nuget-global-packages", Env = "NUGET_PACKAGES", Arg = "nuget locals global-packages --clear" }
+        };
+        foreach (var spec in specs)
+        {
+            string root = Folder("pin-" + spec.Id);
+            string fake = Tool("fake-" + spec.Id, "echo PINNED=%" + spec.Env + "%\r\necho ARGS=%*\r\nexit /b 0\r\n");
+            var runner = Runner(Group(spec.Id, root), fake);
+            var plan = runner.Prepare(spec.Id);
+            Assert(plan.Arguments == spec.Arg && plan.DisplayCommand.Contains(spec.Env), "Wrong arguments or display env for " + spec.Id);
+            var result = runner.Run(plan, Path.Combine(sandbox, "logs-" + spec.Id), CancellationToken.None, null);
+            Assert(result.Error == null && result.ExitCode == 0 && result.Output.Contains("PINNED=" + root) && result.Output.Contains("ARGS=" + spec.Arg),
+                "CLI execution did not pin environment or pass expected arguments for " + spec.Id + ": " + result.Output);
+        }
+    }
+    private static void TestBrowserCacheClear()
+    {
+        foreach (string id in new[] { "playwright-browsers", "cypress-cache", "puppeteer-cache" })
+        {
+            string root = Folder("browser-" + id);
+            string nested = Path.Combine(root, "chromium-1140"); Directory.CreateDirectory(nested);
+            File.WriteAllText(Path.Combine(nested, "chrome.bin"), "binary");
+            var result = Run(Runner(Group(id, root)), id, "logs-" + id);
+            Assert(result.Error == null && Directory.Exists(root) && !Directory.EnumerateFileSystemEntries(root).Any(),
+                "Browser cache clear failed or removed root for " + id + ": " + result.Error);
         }
     }
     private static void TestMissingTool()

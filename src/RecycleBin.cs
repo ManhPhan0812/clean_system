@@ -105,7 +105,7 @@ namespace CleanSystem
             finally { if (items != null) foreach (var item in items) item.Dispose(); }
             return result;
         }
-        private static Task<T> OnSta<T>(Func<T> action)
+        internal static Task<T> OnSta<T>(Func<T> action)
         {
             var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             // Shell dialogs and COM callbacks need an STA with a live message loop.

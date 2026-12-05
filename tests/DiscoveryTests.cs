@@ -16,6 +16,9 @@ internal static class DiscoveryTests
         run("discovered rows are InspectOnly, deduplicated and never runnable", TestDiscoveredRows);
         run("discovered rows outside C are blocked, never measured or deleted", TestDiscoveredOffDriveBlocked);
         run("a group with an explicit policy override runs its own command, not the Id mapping", TestPolicyOverride);
+        run("dynamic machine Other discovery omits absent tools, surfaces present apps/caches, and protects system roots", TestDynamicMachineOtherDiscovery);
+        run("SafeSubcaches and BrowserSubcaches strictly protect user profiles, cookies, tdata, and project folders", TestSafeSubcacheAndBrowserRules);
+        run("Other recycle sink refuses permanent fallback and service enforces protected roots and durable audit", TestOtherRecycleSafetyAndAudit);
     }
 
     private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -115,5 +118,162 @@ internal static class DiscoveryTests
         Assert(plan.Action == CommandAction.ClearContents, "Runner ignored the group's policy override.");
         var result = runner.Run(plan, Path.Combine(sandbox, "logs-override"), CancellationToken.None, null);
         Assert(result.Error == null && Directory.Exists(root) && !Directory.EnumerateFileSystemEntries(root).Any(), "Override clear command did not run: " + result.Error);
+    }
+
+    private sealed class MockOtherRecycleBackend : IOtherRecycleBackend
+    {
+        public string LastPath;
+        public OtherRecycleOutcome NextOutcome = new OtherRecycleOutcome { Moved = true };
+        public OtherRecycleOutcome MoveToRecycleBin(string targetPath, IntPtr owner)
+        {
+            LastPath = targetPath;
+            return NextOutcome;
+        }
+    }
+
+    private static void TestDynamicMachineOtherDiscovery()
+    {
+        string machine = Folder("fake-machine");
+        string user = Path.Combine(machine, @"Users\Dev");
+        string local = Path.Combine(user, @"AppData\Local");
+        string localLow = Path.Combine(user, @"AppData\LocalLow");
+        string roaming = Path.Combine(user, @"AppData\Roaming");
+        string programData = Path.Combine(machine, "ProgramData");
+        string windows = Path.Combine(machine, "Windows");
+        string driveC = Path.Combine(machine, "DriveC");
+
+        // Present machine directories
+        Directory.CreateDirectory(Path.Combine(user, @".gradle\caches"));
+        Directory.CreateDirectory(Path.Combine(user, ".ssh"));
+        Directory.CreateDirectory(Path.Combine(user, "Documents"));
+        Directory.CreateDirectory(Path.Combine(local, "npm-cache"));
+        Directory.CreateDirectory(Path.Combine(local, "SquirrelTemp"));
+        Directory.CreateDirectory(Path.Combine(local, "@demo-updater"));
+        Directory.CreateDirectory(Path.Combine(local, @"Google\Chrome\User Data"));
+        Directory.CreateDirectory(Path.Combine(local, "Programs"));
+        Directory.CreateDirectory(Path.Combine(localLow, @"Unity\Cache"));
+        Directory.CreateDirectory(Path.Combine(roaming, "Code"));
+        Directory.CreateDirectory(Path.Combine(roaming, "Telegram Desktop"));
+        Directory.CreateDirectory(Path.Combine(programData, "Package Cache"));
+        Directory.CreateDirectory(Path.Combine(driveC, "AMD"));
+        Directory.CreateDirectory(Path.Combine(driveC, "dev"));
+        Directory.CreateDirectory(Path.Combine(driveC, "Windows"));
+
+        var roots = new DynamicOtherRoots
+        {
+            UserProfile = user,
+            LocalAppData = local,
+            LocalLowAppData = localLow,
+            RoamingAppData = roaming,
+            ProgramData = programData,
+            WindowsDir = windows,
+            DriveCRoot = driveC,
+            ToolAnswers = new System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal),
+            EnvironmentVariables = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        };
+
+        var groups = DynamicOtherDiscovery.DiscoverFromRoots(roots, false);
+        // Absent tools like Cypress/Ollama/Flutter must NOT appear
+        Assert(!groups.Any(g => g.Id == "cypress-cache" || g.Id == "ollama-models" || g.Id == "pub-cache"), "Absent tools appeared as phantom rows.");
+        // Sensitive / OS library folders must NOT appear
+        Assert(!groups.Any(g => g.Root.EndsWith(@"\.ssh", StringComparison.OrdinalIgnoreCase) || g.Root.EndsWith(@"\Documents", StringComparison.OrdinalIgnoreCase)),
+            "Sensitive or OS library folder appeared in Other.");
+
+        Assert(groups.Any(g => g.Id == "gradle-caches" && g.Rule == CleanupRule.GradleDerived && g.OwnerGuard == "java"), "Gradle caches missing or wrong guard.");
+        Assert(groups.Any(g => g.Id == "npm-cache" && g.CanClean && g.Rule == CleanupRule.SafeCacheFolder), "npm-cache not mapped as cleanable.");
+        Assert(groups.Any(g => g.Root.EndsWith("SquirrelTemp", StringComparison.OrdinalIgnoreCase) && g.CanClean), "SquirrelTemp not mapped as cleanable.");
+        Assert(groups.Any(g => g.Root.EndsWith("@demo-updater", StringComparison.OrdinalIgnoreCase) && g.CanClean), "Electron updater not mapped as cleanable.");
+        Assert(groups.Any(g => g.Id == "chrome-user-data" && g.Rule == CleanupRule.BrowserSubcaches && g.ProtectedFromRecycle), "Chrome User Data missing or not protected from Recycle.");
+        Assert(groups.Any(g => g.Root.EndsWith(@"\Code", StringComparison.OrdinalIgnoreCase) && g.Rule == CleanupRule.SafeSubcaches), "VS Code Roaming not mapped to SafeSubcaches.");
+        Assert(groups.Any(g => g.Root.EndsWith(@"\Telegram Desktop", StringComparison.OrdinalIgnoreCase) && g.Rule == CleanupRule.InspectOnly), "Telegram Desktop was not protected as InspectOnly.");
+        Assert(groups.Any(g => g.Id == "package-cache" && g.Rule == CleanupRule.InspectOnly && g.ProtectedFromRecycle), "Package Cache not protected.");
+        Assert(groups.Any(g => g.Id == "local-programs" && g.Rule == CleanupRule.InspectOnly && g.ProtectedFromRecycle), "Local Programs not protected.");
+        Assert(groups.Any(g => g.Id == "drive-c-amd" && g.CanClean), "C:\\AMD not mapped as cleanable.");
+        Assert(groups.Any(g => g.Root.EndsWith(@"\dev", StringComparison.OrdinalIgnoreCase) && g.Rule == CleanupRule.InspectOnly && g.ProtectedFromRecycle), "C:\\dev not protected.");
+
+        // Verify subfolder drill-down classification
+        Directory.CreateDirectory(Path.Combine(roaming, @"Code\Cache"));
+        File.WriteAllText(Path.Combine(roaming, @"Code\Cache\data.bin"), "12345");
+        Directory.CreateDirectory(Path.Combine(roaming, @"Code\User"));
+        File.WriteAllText(Path.Combine(roaming, @"Code\User\settings.json"), "{}");
+        var subs = DynamicOtherDiscovery.InspectSubfolders("vscode-roaming", Path.Combine(roaming, "Code"), CancellationToken.None);
+        Assert(subs.Single(s => s.Name == "Cache").Bytes == 5 && !subs.Single(s => s.Name == "Cache").Protected, "Drill-down failed on Cache subfolder.");
+        Assert(subs.Single(s => s.Name == "User").Protected, "Drill-down failed to mark User subfolder as Protected.");
+    }
+
+    private static void TestSafeSubcacheAndBrowserRules()
+    {
+        string codeRoot = Folder("subcache-vscode");
+        var codeGroup = new CleanupGroup("vscode-roaming", "VS Code", "", codeRoot, true, CleanupRule.SafeSubcaches);
+        Assert(Cleaner.MatchesRule(codeGroup, Path.Combine(codeRoot, @"Cache\Cache_Data\f_0001")), "VS Code Cache rejected.");
+        Assert(Cleaner.MatchesRule(codeGroup, Path.Combine(codeRoot, @"GPUCache\data_0")), "VS Code GPUCache rejected.");
+        Assert(Cleaner.MatchesRule(codeGroup, Path.Combine(codeRoot, @"CachedData\abc\main.js")), "VS Code CachedData rejected.");
+        Assert(!Cleaner.MatchesRule(codeGroup, Path.Combine(codeRoot, @"User\settings.json")), "VS Code User settings allowed!");
+        Assert(!Cleaner.MatchesRule(codeGroup, Path.Combine(codeRoot, @"User\globalStorage\state.vscdb")), "VS Code globalStorage allowed!");
+        Assert(!Cleaner.MatchesRule(codeGroup, Path.Combine(codeRoot, @"Cache\lock")), "Lock file allowed!");
+
+        string chromeRoot = Folder("subcache-chrome");
+        var chromeGroup = new CleanupGroup("chrome-user-data", "Chrome", "", chromeRoot, true, CleanupRule.BrowserSubcaches);
+        Assert(Cleaner.MatchesRule(chromeGroup, Path.Combine(chromeRoot, @"Default\Cache\Cache_Data\f_0001")), "Chrome Profile Cache_Data rejected.");
+        Assert(Cleaner.MatchesRule(chromeGroup, Path.Combine(chromeRoot, @"Profile 1\GPUCache\data_0")), "Chrome Profile 1 GPUCache rejected.");
+        Assert(Cleaner.MatchesRule(chromeGroup, Path.Combine(chromeRoot, @"ShaderCache\data_0")), "Chrome ShaderCache rejected.");
+        Assert(!Cleaner.MatchesRule(chromeGroup, Path.Combine(chromeRoot, @"Default\Cookies")), "Chrome Cookies allowed!");
+        Assert(!Cleaner.MatchesRule(chromeGroup, Path.Combine(chromeRoot, @"Default\Login Data")), "Chrome Login Data allowed!");
+        Assert(!Cleaner.MatchesRule(chromeGroup, Path.Combine(chromeRoot, @"Default\Local Storage\leveldb\000003.log")), "Chrome Local Storage allowed!");
+
+        string capcutRoot = Folder("subcache-bytedance");
+        var capcutGroup = new CleanupGroup("bytedance", "CapCut", "", capcutRoot, true, CleanupRule.SafeSubcaches);
+        Assert(Cleaner.MatchesRule(capcutGroup, Path.Combine(capcutRoot, @"User Data\Cache\clip.bin")), "CapCut Cache rejected.");
+        Assert(!Cleaner.MatchesRule(capcutGroup, Path.Combine(capcutRoot, @"User Data\Projects\my-video\draft.json")), "CapCut Projects allowed!");
+
+        string spotifyRoot = Path.Combine(sandbox, "Spotify");
+        Directory.CreateDirectory(spotifyRoot);
+        var spotifyGroup = new CleanupGroup("spotify", "Spotify", "", spotifyRoot, true, CleanupRule.SafeSubcaches);
+        Assert(Cleaner.MatchesRule(spotifyGroup, Path.Combine(spotifyRoot, @"Data\00\stream.file")), "Spotify Data cache rejected.");
+        Assert(Cleaner.MatchesRule(spotifyGroup, Path.Combine(spotifyRoot, @"Storage\00\cache.file")), "Spotify Storage cache rejected.");
+        Assert(!Cleaner.MatchesRule(spotifyGroup, Path.Combine(spotifyRoot, @"Users\me-user\prefs")), "Spotify Users prefs allowed!");
+
+        string adobeRoot = Path.Combine(sandbox, "Adobe");
+        Directory.CreateDirectory(adobeRoot);
+        var adobeGroup = new CleanupGroup("adobe", "Adobe", "", adobeRoot, true, CleanupRule.SafeSubcaches);
+        Assert(Cleaner.MatchesRule(adobeGroup, Path.Combine(adobeRoot, @"Common\Media Cache Files\clip.pek")), "Adobe Media Cache Files rejected.");
+        Assert(!Cleaner.MatchesRule(adobeGroup, Path.Combine(adobeRoot, @"Premiere Pro\24.0\Profile\presets.prfpset")), "Adobe presets allowed!");
+    }
+
+    private static void TestOtherRecycleSafetyAndAudit()
+    {
+        var sink = new ShellRecycleSink();
+        // Without TSF_DELETE_RECYCLE_IF_POSSIBLE (0x0080), PreDeleteItem MUST abort to prevent permanent delete!
+        int abortHr = sink.PreDeleteItem(0x00000000u, null);
+        Assert(abortHr == ShellRecycleSink.CopyEngineEUserCancelled && sink.RefusedPermanent, "ShellRecycleSink did not block permanent deletion fallback.");
+        int allowHr = sink.PreDeleteItem(ShellRecycleSink.TsfDeleteRecycleIfPossible, null);
+        Assert(allowHr == 0, "ShellRecycleSink blocked valid recycle operation.");
+
+        string appRoot = Folder("recycle-app");
+        string subCache = Path.Combine(appRoot, "Cache");
+        Directory.CreateDirectory(subCache);
+        File.WriteAllText(Path.Combine(subCache, "a.bin"), "123456");
+
+        var protectedGroup = new CleanupGroup("package-cache", "Package Cache", "", appRoot, true, CleanupRule.InspectOnly, "", "", "", null, null, null, null, true);
+        var mockBackend = new MockOtherRecycleBackend();
+        var service = new OtherRecycleService(mockBackend);
+
+        // Protected group must be rejected before invoking backend
+        var blockedRes = service.MoveCore(appRoot, protectedGroup, 6, Folder("recycle-move-logs-blocked"), IntPtr.Zero);
+        Assert(!blockedRes.Moved && mockBackend.LastPath == null && blockedRes.Error != null, "Protected group reached Recycle backend.");
+
+        // Audit log failure must fail closed
+        var safeGroup = new CleanupGroup("dyn-app", "Demo App", "", appRoot, true, CleanupRule.SafeSubcaches);
+        string badLog = Path.Combine(sandbox, "recycle-move-bad-log");
+        File.WriteAllText(badLog, "file-blocking-dir");
+        var auditFail = service.MoveCore(subCache, safeGroup, 6, badLog, IntPtr.Zero);
+        Assert(!auditFail.Moved && mockBackend.LastPath == null, "Recycle proceeded without durable audit log.");
+
+        // Valid move records recycle-move-*.log and is parsed by LogHistory
+        string goodLogs = Folder("recycle-move-logs-ok");
+        var okRes = service.MoveCore(subCache, safeGroup, 6, goodLogs, IntPtr.Zero);
+        Assert(okRes.Moved && mockBackend.LastPath == PathPolicy.Normalize(subCache) && File.Exists(okRes.LogPath), "Valid Other recycle failed: " + okRes.Error);
+        var history = LogHistory.Load(goodLogs);
+        Assert(history.TotalRuns == 1 && history.TotalFreedBytes == 6 && history.Entries[0].Kind == "Đưa vào Thùng rác", "LogHistory did not parse recycle-move log.");
     }
 }

@@ -12,19 +12,51 @@ $outputPath = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) { [System.IO
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 $references = @('System.dll', 'System.Core.dll', 'System.Xaml.dll') | ForEach-Object { '/reference:' + (Join-Path $frameworkPath $_) }
 $references += @('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll') | ForEach-Object { '/reference:' + (Join-Path $frameworkPath "WPF\$_") }
+$appSources = @(
+    'src\Cleaner.cs',
+    'src\Commands.cs',
+    'src\Discovery.cs',
+    'src\RecycleBin.cs',
+    'src\ShellRecycleBin.cs',
+    'src\WindowsUpdate.cs',
+    'src\TempElevation.cs',
+    'src\WorkspaceCleaner.cs',
+    'src\OtherCatalog.cs',
+    'src\LogHistory.cs',
+    'src\Program.cs',
+    'src\SmokeTests.cs'
+) | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $arguments = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/warn:4', '/utf8output', '/codepage:65001',
     ('/out:' + (Join-Path $outputPath 'DonDepOCung.exe')),
     ('/win32manifest:' + (Join-Path $PSScriptRoot 'app.manifest')),
     ('/resource:' + (Join-Path $PSScriptRoot 'src\MainWindow.xaml') + ',CleanSystem.MainWindow.xaml'))
-& $compilerPath @arguments @references (Join-Path $PSScriptRoot 'src\Cleaner.cs') (Join-Path $PSScriptRoot 'src\Commands.cs') (Join-Path $PSScriptRoot 'src\Discovery.cs') (Join-Path $PSScriptRoot 'src\RecycleBin.cs') (Join-Path $PSScriptRoot 'src\ShellRecycleBin.cs') (Join-Path $PSScriptRoot 'src\WindowsUpdate.cs') (Join-Path $PSScriptRoot 'src\TempElevation.cs') (Join-Path $PSScriptRoot 'src\Program.cs')
+& $compilerPath @arguments @references @appSources
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 Write-Host "Built: $outputPath\DonDepOCung.exe"
 if ($Test) {
-    & $compilerPath /nologo /target:exe /warn:4 /utf8output /codepage:65001 "/out:$outputPath\CleanSystem.Tests.exe" /reference:System.dll /reference:System.Core.dll ('/reference:' + (Join-Path $frameworkPath 'WPF\WindowsBase.dll')) (Join-Path $PSScriptRoot 'src\Cleaner.cs') (Join-Path $PSScriptRoot 'src\Commands.cs') (Join-Path $PSScriptRoot 'src\Discovery.cs') (Join-Path $PSScriptRoot 'src\RecycleBin.cs') (Join-Path $PSScriptRoot 'src\ShellRecycleBin.cs') (Join-Path $PSScriptRoot 'src\WindowsUpdate.cs') (Join-Path $PSScriptRoot 'tests\CleanerTests.cs') (Join-Path $PSScriptRoot 'tests\CommandTests.cs') (Join-Path $PSScriptRoot 'tests\DiscoveryTests.cs') (Join-Path $PSScriptRoot 'tests\RecycleBinTests.cs') (Join-Path $PSScriptRoot 'tests\WindowsUpdateTests.cs')
+    $testSources = @(
+        'src\Cleaner.cs',
+        'src\Commands.cs',
+        'src\Discovery.cs',
+        'src\RecycleBin.cs',
+        'src\ShellRecycleBin.cs',
+        'src\WindowsUpdate.cs',
+        'src\TempElevation.cs',
+        'src\WorkspaceCleaner.cs',
+        'src\OtherCatalog.cs',
+        'src\LogHistory.cs',
+        'tests\CleanerTests.cs',
+        'tests\CommandTests.cs',
+        'tests\DiscoveryTests.cs',
+        'tests\RecycleBinTests.cs',
+        'tests\WindowsUpdateTests.cs',
+        'tests\WorkspaceTests.cs'
+    ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
+    & $compilerPath /nologo /target:exe /warn:4 /utf8output /codepage:65001 "/out:$outputPath\CleanSystem.Tests.exe" /reference:System.dll /reference:System.Core.dll ('/reference:' + (Join-Path $frameworkPath 'WPF\WindowsBase.dll')) @testSources
     if ($LASTEXITCODE -ne 0) { throw 'Test build failed.' }
     & (Join-Path $outputPath 'CleanSystem.Tests.exe') (Join-Path $PSScriptRoot 'test-output')
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
     $smokeProcess = Start-Process -FilePath (Join-Path $outputPath 'DonDepOCung.exe') -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru -Wait
     if ($smokeProcess.ExitCode -ne 0) { throw "UI smoke test failed. See $outputPath\smoke-test.txt." }
-    Write-Host "UI smoke test passed; previews: $outputPath\preview.png and preview-developer.png"
+    Write-Host "UI smoke test passed; previews: $outputPath\preview.png, preview-developer.png and preview-workspace.png"
 }
