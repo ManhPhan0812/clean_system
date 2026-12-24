@@ -496,9 +496,13 @@ namespace CleanSystem
                 }
                 if (lower == "packages")
                 {
+                    add(OtherRecipeCatalog.BuildStoreAppCache(dir));
                     AddChildIfExists(dir, @"MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams", "new-msteams-cache", add);
                     foreach (string sub in SafeChildDirectories(dir))
                     {
+                        string uvCache = Path.Combine(sub, @"LocalCache\Local\uv\cache");
+                        if (Directory.Exists(uvCache))
+                            add(OtherRecipeCatalog.BuildStoreUvCache(uvCache, Path.GetFileName(sub)));
                         if (Path.GetFileName(sub).StartsWith("CanonicalGroupLimited", StringComparison.OrdinalIgnoreCase))
                             add(OtherRecipeCatalog.BuildById("wsl-ubuntu-distro", sub, "local-scan"));
                     }
@@ -705,7 +709,7 @@ namespace CleanSystem
             return list.OrderByDescending(e => e.Bytes).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
-        private static void MeasureSubtree(string directory, CancellationToken token, out long bytes, out int count, out bool partial)
+        internal static void MeasureSubtree(string directory, CancellationToken token, out long bytes, out int count, out bool partial)
         {
             bytes = 0; count = 0; partial = false;
             var stack = new Stack<string>();
@@ -855,6 +859,54 @@ namespace CleanSystem
                     return true;
             }
             return false;
+        }
+
+        // root is %LOCALAPPDATA%\Packages, so paths are <package>\<area>\...
+        // LocalState and the rest of LocalCache hold real app data; only temporary and cache folders match.
+        public static bool MatchesStoreAppCache(string root, string path)
+        {
+            if (!PathPolicy.IsWithin(path, root) || Cleaner.IsLockOrTagFile(path)) return false;
+            string[] parts = PathPolicy.Normalize(path).Substring(PathPolicy.Normalize(root).Length + 1).Split('\\');
+            if (parts.Length < 3) return false;
+            string area = parts[1];
+            if (area.Equals("TempState", StringComparison.OrdinalIgnoreCase)) return true;
+            if (area.Equals("AC", StringComparison.OrdinalIgnoreCase))
+                return parts.Length >= 4 && (parts[2].Equals("INetCache", StringComparison.OrdinalIgnoreCase) || parts[2].Equals("Temp", StringComparison.OrdinalIgnoreCase));
+            if (!area.Equals("LocalCache", StringComparison.OrdinalIgnoreCase)) return false;
+            // New Teams already has its own row; matching it twice would double the reported size.
+            if (parts.Length > 4 && parts[0].StartsWith("MSTeams_", StringComparison.OrdinalIgnoreCase) &&
+                parts[2].Equals("Microsoft", StringComparison.OrdinalIgnoreCase) && parts[3].Equals("MSTeams", StringComparison.OrdinalIgnoreCase)) return false;
+            if (parts.Length > 4 && parts[2].Equals("Local", StringComparison.OrdinalIgnoreCase))
+            {
+                // uv documents that its cache must not be edited file by file; it gets a whole-folder row instead.
+                if (parts[3].Equals("uv", StringComparison.OrdinalIgnoreCase)) return false;
+                if (parts[3].Equals("go-build", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            bool cache = false;
+            for (int i = 2; i < parts.Length - 1; i++)
+            {
+                // Poetry keeps live virtual environments below its "Cache" folder.
+                if (ProtectedSubfolderNames.Contains(parts[i]) || parts[i].Equals("virtualenvs", StringComparison.OrdinalIgnoreCase) ||
+                    parts[i].Equals("envs", StringComparison.OrdinalIgnoreCase)) return false;
+                if (SafeCacheSegmentNames.Contains(parts[i])) cache = true;
+            }
+            return cache;
+        }
+
+        public static CleanupGroup BuildStoreAppCache(string root)
+        {
+            return new CleanupGroup("store-app-cache", "Cache app Microsoft Store · Packages", "Chỉ dọn cache và file tạm của app Store · giữ dữ liệu & đăng nhập", root, true, CleanupRule.StoreAppCache,
+                "Đóng các app Store đang mở trước khi dọn. Chỉ xóa TempState, AC\\INetCache, AC\\Temp và các thư mục cache bên trong LocalCache. LocalState, cấu hình, phiên đăng nhập và virtualenv được giữ nguyên. Cache uv có dòng riêng.",
+                "", "https://learn.microsoft.com/en-us/windows/apps/design/app-settings/store-and-retrieve-app-data", null, null, "local-scan", null, true);
+        }
+
+        public static CleanupGroup BuildStoreUvCache(string root, string packageName)
+        {
+            string app = packageName.Split('_')[0];
+            return new CleanupGroup("store-uv-" + app.ToLowerInvariant(), "uv · cache trong app " + app, "Xóa trọn cache gói Python mà app Store này tải về · tải lại khi cần", root, true, CleanupRule.InspectOnly,
+                "Xóa toàn bộ nội dung cache uv nằm riêng trong app " + app + " (tương đương uv cache clean), giữ thư mục gốc. Đóng hẳn app trước khi chạy; lần sau uv sẽ tải lại gói.",
+                "", "https://docs.astral.sh/uv/concepts/cache/", CommandAction.ClearContents, null, "local-scan",
+                "package:" + packageName, true);
         }
 
         public static CleanupGroup CreateWindowsUpdateGroup(string root)
@@ -1096,11 +1148,11 @@ namespace CleanSystem
                         Cleaner.FolderResetCommand(norm), "https://github.com/abhigyanpatwari/GitNexus/blob/main/gitnexus/src/cli/clean.ts", null, null, source);
                 case "vscode-extensions":
                     return new CleanupGroup(id, "VS Code · extensions (.vscode)", "Tiện ích đã cài · gỡ trong Extensions (Ctrl+Shift+X)", norm, true, CleanupRule.InspectOnly,
-                        "Mở VS Code, vào Extensions (Ctrl+Shift+X), chọn tiện ích không dùng rồi Uninstall. Không xóa hàng loạt thư mục extensions.",
+                        "Mở VS Code, vào Extensions (Ctrl+Shift+X), chọn tiện ích không dùng rồi Uninstall. Không xóa hàng loạt thư mục extensions; bản cũ còn sót thì dọn ở mục Extension cũ.",
                         "", "", null, null, source, null, true);
                 case "cursor-extensions":
                     return new CleanupGroup(id, "Cursor · extensions (.cursor)", "Tiện ích đã cài · gỡ trong Extensions (Ctrl+Shift+X)", norm, true, CleanupRule.InspectOnly,
-                        "Mở Cursor, vào Extensions (Ctrl+Shift+X), chọn tiện ích không dùng rồi Uninstall. Không xóa hàng loạt thư mục extensions.",
+                        "Mở Cursor, vào Extensions (Ctrl+Shift+X), chọn tiện ích không dùng rồi Uninstall. Không xóa hàng loạt thư mục extensions; bản cũ còn sót thì dọn ở mục Extension cũ.",
                         "", "", null, null, source, null, true);
                 case "nvidia-displaydriver":
                     return new CleanupGroup(id, @"NVIDIA · bộ cài driver đã giải nén (C:\NVIDIA\DisplayDriver)", "Bộ cài cũ sau khi cập nhật card đồ họa · rất an toàn để xóa", norm, true, CleanupRule.SafeCacheFolder,

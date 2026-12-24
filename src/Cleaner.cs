@@ -22,6 +22,8 @@ namespace CleanSystem
         SafeCacheFolder,
         SafeSubcaches,
         BrowserSubcaches,
+        StoreAppCache,
+        SystemJunk,
         InspectOnly
     }
 
@@ -397,7 +399,12 @@ namespace CleanSystem
                 new CleanupGroup("nvidia-dx-cache", "NVIDIA · DXCache", "Cache shader DirectX của NVIDIA · bỏ qua file đang mở · tùy chọn", Path.Combine(local, @"NVIDIA\DXCache")),
                 new CleanupGroup("nvidia-gl-cache", "NVIDIA · GLCache", "Cache shader OpenGL của NVIDIA · bỏ qua file đang mở · tùy chọn", Path.Combine(local, @"NVIDIA\GLCache")),
                 new CleanupGroup("amd-dx-cache", "AMD · DxCache", "Cache shader DirectX của AMD · bỏ qua file đang mở · tùy chọn", Path.Combine(local, @"AMD\DxCache")),
-                new CleanupGroup("user-crash-dumps", "Crash Dumps ứng dụng (.dmp)", "File dump lỗi ứng dụng trong AppData · tùy chọn", Path.Combine(local, "CrashDumps"))
+                new CleanupGroup("user-crash-dumps", "Crash Dumps ứng dụng (.dmp)", "File dump lỗi ứng dụng trong AppData · tùy chọn", Path.Combine(local, "CrashDumps")),
+                new CleanupGroup("thumbnail-cache", "Cache ảnh thu nhỏ & biểu tượng", "Windows tự tạo lại · file Explorer đang mở sẽ được bỏ qua · tùy chọn", Path.Combine(local, @"Microsoft\Windows\Explorer"), rule: CleanupRule.SystemJunk),
+                new CleanupGroup("cbs-logs", "Log cập nhật Windows cũ (CBS)", "Chỉ file CbsPersist đã đóng · cần quyền quản trị · tùy chọn", Path.Combine(windows, @"Logs\CBS"), rule: CleanupRule.SystemJunk),
+                new CleanupGroup("minidump", "Minidump màn hình xanh", "Để tìm nguyên nhân lỗi · cần quyền quản trị · không nằm trong Chọn tất cả", Path.Combine(windows, "Minidump"), rule: CleanupRule.SystemJunk),
+                new CleanupGroup("live-kernel-dumps", "Dump lỗi driver (LiveKernelReports)", "Để tìm nguyên nhân lỗi · cần quyền quản trị · không nằm trong Chọn tất cả", Path.Combine(windows, "LiveKernelReports"), rule: CleanupRule.SystemJunk),
+                new CleanupGroup("memory-dump", "Memory dump (MEMORY.DMP)", "Chỉ đúng file MEMORY.DMP · cần quyền quản trị · không nằm trong Chọn tất cả", windows, rule: CleanupRule.SystemJunk)
             };
             groups.AddRange(DynamicOtherDiscovery.DiscoverMachineGroups(queryCliTools));
             // System temp/report roots are only in scope on C:. A developer root that resolves to another
@@ -408,7 +415,8 @@ namespace CleanSystem
 
         internal static readonly string[] AllowedSystemSuffixes = {
             @"\Temp", @"\WER\ReportArchive", @"\WER\ReportQueue",
-            @"\D3DSCache", @"\NVIDIA\DXCache", @"\NVIDIA\GLCache", @"\AMD\DxCache", @"\CrashDumps"
+            @"\D3DSCache", @"\NVIDIA\DXCache", @"\NVIDIA\GLCache", @"\AMD\DxCache", @"\CrashDumps",
+            @"\Microsoft\Windows\Explorer", @"\Logs\CBS", @"\Minidump", @"\LiveKernelReports"
         };
 
         internal static string FolderResetCommand(string root)
@@ -444,6 +452,10 @@ namespace CleanSystem
                 return OtherRecipeCatalog.MatchesBrowserSubcache(group.Root, path);
             if (group.Rule == CleanupRule.SafeSubcaches)
                 return OtherRecipeCatalog.MatchesSafeSubcache(group.Id, group.Root, path);
+            if (group.Rule == CleanupRule.StoreAppCache)
+                return OtherRecipeCatalog.MatchesStoreAppCache(group.Root, path);
+            if (group.Rule == CleanupRule.SystemJunk)
+                return SystemCleanup.Matches(group.Id, group.Root, path);
             return true;
         }
 
@@ -529,7 +541,10 @@ namespace CleanSystem
                 string busyState = null; string busyError = null;
                 bool ownerBusy = group.CanClean && IsOwnerBusy(group, out busyState, out busyError);
                 // InspectOnly/inventory groups do not allocate FileCandidate objects, so they can safely count up to MeasureLimit.
-                int entryLimit = (group.CanClean && !ownerBusy) ? CandidateLimit : MeasureLimit;
+                // Store packages mix a few caches into a large tree; walk all of it and cap only the candidates.
+                int entryLimit = (group.CanClean && !ownerBusy && group.Rule != CleanupRule.StoreAppCache) ? CandidateLimit : MeasureLimit;
+                bool junk = group.Rule == CleanupRule.SystemJunk;
+                bool topLevelOnly = junk && !SystemCleanup.IsRecursive(group.Id);
                 try
                 {
                     if (PathPolicy.HasLinkedAncestor(group.Root)) { group.State = "Bỏ qua thư mục liên kết"; group.Partial = true; result.Skipped++; continue; }
@@ -550,8 +565,11 @@ namespace CleanSystem
                                 try
                                 {
                                     FileAttributes attributes = found.Attributes;
+                                    if (topLevelOnly && (attributes & FileAttributes.Directory) != 0) continue;
                                     if ((attributes & FileAttributes.ReparsePoint) != 0) { result.Skipped++; group.Partial = true; continue; }
                                     if ((attributes & FileAttributes.Directory) != 0) { pending.Push(found.FullPath); continue; }
+                                    // Junk rows report only their own files, not everything else sharing the folder.
+                                    if (junk && !MatchesRule(group, found.FullPath)) continue;
                                     group.TotalBytes += found.Length; group.TotalCount++;
                                     if (!group.CanClean || ownerBusy || !MatchesRule(group, found.FullPath)) continue;
                                     if (UnsafeAttributes(attributes)) { result.Skipped++; continue; }
@@ -569,8 +587,15 @@ namespace CleanSystem
                     }
                     group.Partial = group.Partial || limited || token.IsCancellationRequested;
                     group.State = limited ? "Quét một phần (giới hạn)" : token.IsCancellationRequested ? "Đã dừng" : ownerBusy ? busyState : !group.CanClean ? "Chỉ thống kê · xem Cách dọn" : result.Skipped > skippedBefore ? "Đã quét · có mục bỏ qua" : "Đã quét";
+                    if (SystemCleanup.NeedsAdministrator(group.Id) && !administrator() && (group.Files.Count > 0 || result.Skipped > skippedBefore))
+                        group.State = "Cần quyền quản trị để đọc đầy đủ và dọn";
                 }
-                catch (Exception e) { if (!ExpectedFileError(e)) throw; group.State = "Không truy cập được"; group.Partial = true; result.Skipped++; }
+                catch (Exception e)
+                {
+                    if (!ExpectedFileError(e)) throw;
+                    group.State = SystemCleanup.NeedsAdministrator(group.Id) && !administrator() ? "Cần quyền quản trị để đọc đầy đủ và dọn" : "Không truy cập được";
+                    group.Partial = true; result.Skipped++;
+                }
             }
             result.Canceled = token.IsCancellationRequested;
             return result;

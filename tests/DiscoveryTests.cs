@@ -19,6 +19,60 @@ internal static class DiscoveryTests
         run("dynamic machine Other discovery omits absent tools, surfaces present apps/caches, and protects system roots", TestDynamicMachineOtherDiscovery);
         run("SafeSubcaches and BrowserSubcaches strictly protect user profiles, cookies, tdata, and project folders", TestSafeSubcacheAndBrowserRules);
         run("Other recycle sink refuses permanent fallback and service enforces protected roots and durable audit", TestOtherRecycleSafetyAndAudit);
+        run("old extension cleanup keeps versions any profile uses, waits for the editor and fails closed", TestOldExtensionVersions);
+    }
+
+    private static string Extension(string root, string folder, string name, string version)
+    {
+        string path = Path.Combine(root, folder);
+        Directory.CreateDirectory(path);
+        File.WriteAllText(Path.Combine(path, "package.json"), "{\"publisher\":\"Pub\",\"name\":\"" + name + "\",\"version\":\"" + version + "\"}");
+        return PathPolicy.Normalize(path);
+    }
+
+    private static string Listed(string folder, string name, string version)
+    {
+        return "{\"identifier\":{\"id\":\"pub." + name + "\"},\"version\":\"" + version + "\",\"relativeLocation\":\"" + folder + "\"}";
+    }
+
+    private static void TestOldExtensionVersions()
+    {
+        string root = Folder("extensions"), profiles = Folder("extension-profiles");
+        string old = Extension(root, "pub.tool-1.9.0", "tool", "1.9.0");
+        Extension(root, "pub.tool-1.10.0", "tool", "1.10.0");
+        Extension(root, "pub.tool-2.0.0", "tool", "2.0.0");                  // newer than anything in use
+        Extension(root, "pub.shared-1.0.0", "shared", "1.0.0");              // still used by a profile
+        Extension(root, "pub.shared-2.0.0", "shared", "2.0.0");
+        Extension(root, "pub.orphan-1.0.0", "orphan", "1.0.0");              // not listed, no replacement
+        Extension(root, "pub.gone-1.0.0", "gone", "1.0.0");                  // replacement listed but missing on disk
+        Extension(root, ".staging", "tool", "0.1.0");
+        string leftover = Extension(root, ".791165ce-d40a-4b20-8b0a-59cba438d651", "removed", "3.0.0");
+        string list = Path.Combine(root, "extensions.json");
+        File.WriteAllText(list, "[" + Listed("pub.tool-1.10.0", "tool", "1.10.0") + "," + Listed("pub.shared-2.0.0", "shared", "2.0.0") + "," + Listed("pub.gone-2.0.0", "gone", "2.0.0") + "]");
+        string profile = Path.Combine(profiles, "p1"); Directory.CreateDirectory(profile);
+        File.WriteAllText(Path.Combine(profile, "extensions.json"), "[" + Listed("pub.shared-1.0.0", "shared", "1.0.0") + "]");
+
+        var editor = new EditorExtensions("Editor", root, profiles, "editor");
+        var backend = new MockOtherRecycleBackend();
+        bool running = true;
+        var cleanup = new ExtensionCleanup(new[] { editor }, new OtherRecycleService(backend), name => running);
+        var scan = cleanup.Scan(CancellationToken.None);
+        Assert(scan.Warnings.Count == 0 && scan.Items.Count == 2 && scan.Items.Any(i => i.FolderPath == leftover), "Hidden leftover folder was not offered.");
+        var superseded = scan.Items.SingleOrDefault(i => i.FolderPath == old);
+        Assert(superseded != null && superseded.CurrentVersion == "1.10.0" && superseded.Bytes > 0, "Old version detection picked the wrong folders.");
+
+        string logs = Path.Combine(sandbox, "logs-extensions");
+        Assert(!cleanup.Remove(superseded, logs, IntPtr.Zero).Moved && backend.LastPath == null, "Removed while the editor was running.");
+        running = false;
+        Assert(cleanup.Remove(superseded, logs, IntPtr.Zero).Moved && backend.LastPath == old, "Old version was not sent to the Recycle Bin.");
+
+        backend.LastPath = null;
+        File.WriteAllText(list, "[" + Listed("pub.tool-1.9.0", "tool", "1.9.0") + "]");
+        Assert(!cleanup.Remove(superseded, logs, IntPtr.Zero).Moved && backend.LastPath == null, "A rolled-back version was removed from a stale list.");
+
+        File.WriteAllText(Path.Combine(profile, "extensions.json"), "{broken");
+        var broken = cleanup.Scan(CancellationToken.None);
+        Assert(broken.Items.Count == 0 && broken.Warnings.Count == 1, "An unreadable profile list did not stop cleanup.");
     }
 
     private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -274,6 +328,6 @@ internal static class DiscoveryTests
         var okRes = service.MoveCore(subCache, safeGroup, 6, goodLogs, IntPtr.Zero);
         Assert(okRes.Moved && mockBackend.LastPath == PathPolicy.Normalize(subCache) && File.Exists(okRes.LogPath), "Valid Other recycle failed: " + okRes.Error);
         var history = LogHistory.Load(goodLogs);
-        Assert(history.TotalRuns == 1 && history.TotalFreedBytes == 6 && history.Entries[0].Kind == "Đưa vào Thùng rác", "LogHistory did not parse recycle-move log.");
+        Assert(history.TotalRuns == 1 && history.TotalFreedBytes == 0 && history.Entries[0].Kind == "Đưa vào Thùng rác", "LogHistory did not parse recycle-move log.");
     }
 }

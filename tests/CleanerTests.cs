@@ -50,6 +50,8 @@ internal static class CleanerTests
             Run("canceling a folder rescan clears only that folder's cleanup candidates", TestCanceledFolderRescan);
             Run("per-file exclusion and empty subdirectory pruning preserve roots and non-empty folders", TestExclusionAndEmptyDirs);
             Run("deferred CLI discovery and non-overlapping measured byte totals stay consistent", TestDeferredDiscoveryAndTotals);
+            Run("system junk rows delete only their own file names and stay at the top level", TestSystemJunk);
+            Run("Store app cleanup keeps app data and leaves uv to its whole-folder command", TestStoreAppCache);
             DiscoveryTests.RunAll(sandbox, Run);
             CommandTests.RunAll(sandbox, Run);
             RecycleBinTests.RunAll(sandbox, Run);
@@ -220,7 +222,8 @@ internal static class CleanerTests
             Assert(!(group.BlockedReason != null && (group.CanClean || group.Selected)), "Blocked root stayed cleanable or selected.");
             if (!group.IsDeveloper)
             {
-                Assert(Cleaner.AllowedSystemSuffixes.Any(suffix => group.Root.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)), "Broad production root: " + group.Root);
+                Assert(Cleaner.AllowedSystemSuffixes.Any(suffix => group.Root.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) ||
+                    (group.Id == "memory-dump" && group.Rule == CleanupRule.SystemJunk), "Broad production root: " + group.Root);
                 Assert(group.Selected == (group.Id == "user-temp" || group.Id == "windows-temp"), "Unexpected default selection for system group: " + group.Id);
             }
             else
@@ -229,7 +232,8 @@ internal static class CleanerTests
                 Assert(group.BlockedReason != null || group.Id == WindowsUpdateCache.GroupId || Directory.Exists(group.Root),
                     "Phantom Other group does not exist on this machine: " + group.Id + " -> " + group.Root);
                 Assert(!group.CanClean || group.Rule == CleanupRule.GradleDerived || group.Rule == CleanupRule.GradleLogs ||
-                    group.Rule == CleanupRule.SafeCacheFolder || group.Rule == CleanupRule.SafeSubcaches || group.Rule == CleanupRule.BrowserSubcaches,
+                    group.Rule == CleanupRule.SafeCacheFolder || group.Rule == CleanupRule.SafeSubcaches || group.Rule == CleanupRule.BrowserSubcaches ||
+                    group.Rule == CleanupRule.StoreAppCache,
                     "Unexpected cleanable rule on Other group: " + group.Id);
                 Assert(!group.ProtectedFromRecycle || !group.CanRecycle, "Protected group stayed recyclable: " + group.Id);
             }
@@ -437,5 +441,65 @@ internal static class CleanerTests
             "Nested measured root was double-counted in NonOverlappingMeasuredBytes.");
         Assert(scan.Groups[0].SortableTotalBytes == 14 && new CleanupGroup("unmeasured", "U", "", parent, true, CleanupRule.InspectOnly).SortableTotalBytes == -1L,
             "SortableTotalBytes did not distinguish measured from unmeasured rows.");
+    }
+    private static void TestSystemJunk()
+    {
+        string root = Folder("junk-memory");
+        string dump = OldFile(root, "MEMORY.DMP"), other = OldFile(root, "keep.ini"), nested = OldFile(root, @"System32\MEMORY.DMP");
+        var engine = new Cleaner(new[] { new CleanupGroup("memory-dump", "Dump", "", root, rule: CleanupRule.SystemJunk) });
+        var scan = engine.Scan(0, CancellationToken.None, null);
+        var group = scan.Groups[0];
+        Assert(group.Count == 1 && group.TotalCount == 1 && group.Files[0].Path == dump && !group.Selected, "Junk row measured or selected unrelated files.");
+        var forged = new[] { other, nested }.Select(path => NativeFiles.Snapshot(path, group.Root, group.Name, false)).ToList();
+        forged.AddRange(group.Files);
+        var result = engine.Clean(forged, scan.CutoffUtc, Path.Combine(sandbox, "logs-junk"), CancellationToken.None, null, true);
+        Assert(result.Deleted == 1 && result.Skipped == 2 && !File.Exists(dump) && File.Exists(other) && File.Exists(nested), "Junk cleanup left its own scope.");
+
+        Assert(SystemCleanup.Matches("live-kernel-dumps", root, Path.Combine(root, @"WATCHDOG\a.dmp")) &&
+            !SystemCleanup.Matches("minidump", root, Path.Combine(root, @"sub\a.dmp")) &&
+            SystemCleanup.Matches("cbs-logs", root, Path.Combine(root, "CbsPersist_20260101.cab")) &&
+            !SystemCleanup.Matches("cbs-logs", root, Path.Combine(root, "CBS.log")) &&
+            SystemCleanup.Matches("thumbnail-cache", root, Path.Combine(root, "thumbcache_256.db")) &&
+            !SystemCleanup.Matches("thumbnail-cache", root, Path.Combine(root, "ExplorerStartupLog.etl")), "Junk file patterns are wrong.");
+        var deep = SystemCleanup.CreateDeepCleanStartInfo();
+        Assert(deep.Verb == "runas" && deep.UseShellExecute && Path.IsPathRooted(deep.FileName) && File.Exists(deep.FileName) &&
+            deep.Arguments.Contains("/StartComponentCleanup") && !deep.Arguments.Contains("/ResetBase"), "Deep clean launch is wrong.");
+    }
+    private static void TestStoreAppCache()
+    {
+        string root = Folder("store-packages");
+        string[] removable = {
+            OldFile(root, @"App_x\TempState\a.tmp"), OldFile(root, @"App_x\AC\INetCache\b.bin"),
+            OldFile(root, @"App_x\LocalCache\Roaming\App\Code Cache\js\c"), OldFile(root, @"App_x\LocalCache\Local\go-build\00\d")
+        };
+        string[] kept = {
+            OldFile(root, @"App_x\LocalState\Cache\data.db"), OldFile(root, @"App_x\LocalCache\Roaming\App\settings.json"),
+            OldFile(root, @"App_x\LocalCache\Roaming\App\User\Cache\e"), OldFile(root, @"App_x\LocalCache\Local\uv\cache\archive-v0\f.py"),
+            OldFile(root, @"App_x\LocalCache\Local\pypoetry\Cache\virtualenvs\v\python.exe"),
+            OldFile(root, @"MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\Cache\g")
+        };
+        var engine = new Cleaner(new[] { OtherRecipeCatalog.BuildStoreAppCache(root) });
+        var scan = engine.Scan(0, CancellationToken.None, null, true);
+        Assert(scan.Groups[0].Count == removable.Length && !scan.Groups[0].CanRecycle, "Store cache scope is wrong or the package tree is recyclable.");
+        Clean(engine, scan, "logs-store");
+        Assert(removable.All(path => !File.Exists(path)) && kept.All(File.Exists), "Store cleanup removed app data or missed cache.");
+
+        var uv = OtherRecipeCatalog.BuildStoreUvCache(Folder("store-uv"), "OpenAI.Codex_abc");
+        var runner = new CommandRunner(new[] { uv }, false, name => null, () => false, () => true);
+        Assert(!uv.CanClean && !uv.CanRecycle && uv.EffectiveAction == CommandAction.ClearContents, "uv row must only offer a whole-folder clear.");
+        var run = runner.Run(runner.Prepare(uv.Id), Path.Combine(sandbox, "logs-store-uv"), CancellationToken.None, null);
+        Assert(!run.Started && run.Error != null && run.Error.Contains("Codex"), "uv cache was cleared while Codex was running.");
+
+        var other = OtherRecipeCatalog.BuildStoreUvCache(Folder("store-uv-other"), "Vendor.Tool_abc");
+        var otherRunner = new CommandRunner(new[] { other }, false, name => null, () => false, () => false);
+        otherRunner.PackageRunning = family => family == "Vendor.Tool_abc";
+        var blocked = otherRunner.Run(otherRunner.Prepare(other.Id), Path.Combine(sandbox, "logs-store-uv"), CancellationToken.None, null);
+        Assert(!blocked.Started && blocked.Error != null && blocked.Error.Contains("Vendor.Tool"), "uv cache was cleared while its Store app was running.");
+
+        Assert(TempElevation.CreateStartInfo(SystemCleanup.CreateDeepCleanStartInfo().FileName, 7, IntPtr.Zero, "cbs-logs", "memory-dump").Arguments == "--windows-temp-admin 7 cbs-logs,memory-dump", "Ticked rows were not carried into elevation.");
+        int days; string[] rows;
+        Assert(TempElevation.TryReadArguments(new[] { "--windows-temp-admin", "7", "cbs-logs,memory-dump" }, out days, out rows) && days == 7 && rows.Length == 2, "Elevation rows were not read back.");
+        bool refused = false; try { TempElevation.TryReadArguments(new[] { "--windows-temp-admin", "7", "cbs-logs,user-temp" }, out days, out rows); } catch (ArgumentException) { refused = true; }
+        Assert(refused, "Elevation accepted a row outside the system junk list.");
     }
 }

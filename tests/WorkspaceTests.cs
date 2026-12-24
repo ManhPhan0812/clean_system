@@ -210,8 +210,11 @@ internal static class WorkspaceTests
         File.WriteAllText(unrelated, "do not purge");
         File.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow.AddDays(-200));
 
+        File.WriteAllText(Path.Combine(logDir, "recycle-move-20261204-040000-eeeeeeee.log"),
+            "2026-12-04T04:00:00.0000000Z BEGIN target=C:\\x\\old-extension; expected_bytes=5000\n2026-12-04T04:00:01.0000000Z END moved=1; bytes=5000; refused_permanent=False\n", Encoding.UTF8);
+
         var summary = LogHistory.Load(logDir);
-        Assert(summary.TotalRuns == 4 && summary.TotalDeletedItems == 16 && summary.TotalFreedBytes == 1048576 + 3072 + 2097152,
+        Assert(summary.TotalRuns == 5 && summary.TotalDeletedItems == 16 && summary.TotalFreedBytes == 1048576 + 3072 + 2097152,
             "LogHistory totals wrong: runs=" + summary.TotalRuns + " items=" + summary.TotalDeletedItems + " bytes=" + summary.TotalFreedBytes);
         Assert(summary.Entries.Any(e => e.Kind == "Dọn file tạm" && e.Summary.Contains("3 thư mục rỗng")), "Cleanup dir summary missing.");
         Assert(summary.Entries.Any(e => e.Kind == "Dự án cũ" && e.Summary.Contains("2 thư mục build")), "Workspace log summary missing.");

@@ -10,7 +10,7 @@ if (-not (Test-Path -LiteralPath $compilerPath)) {
 }
 $outputPath = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) { [System.IO.Path]::GetFullPath($OutputDirectory) } else { [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot $OutputDirectory)) }
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
-$references = @('System.dll', 'System.Core.dll', 'System.Xaml.dll') | ForEach-Object { '/reference:' + (Join-Path $frameworkPath $_) }
+$references = @('System.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll') | ForEach-Object { '/reference:' + (Join-Path $frameworkPath $_) }
 $references += @('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll') | ForEach-Object { '/reference:' + (Join-Path $frameworkPath "WPF\$_") }
 $appSources = @(
     'src\Cleaner.cs',
@@ -23,6 +23,8 @@ $appSources = @(
     'src\WorkspaceCleaner.cs',
     'src\OtherCatalog.cs',
     'src\LogHistory.cs',
+    'src\SystemCleanup.cs',
+    'src\ExtensionCleanup.cs',
     'src\Program.cs',
     'src\SmokeTests.cs'
 ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
@@ -45,6 +47,8 @@ if ($Test) {
         'src\WorkspaceCleaner.cs',
         'src\OtherCatalog.cs',
         'src\LogHistory.cs',
+        'src\SystemCleanup.cs',
+        'src\ExtensionCleanup.cs',
         'tests\CleanerTests.cs',
         'tests\CommandTests.cs',
         'tests\DiscoveryTests.cs',
@@ -52,7 +56,7 @@ if ($Test) {
         'tests\WindowsUpdateTests.cs',
         'tests\WorkspaceTests.cs'
     ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
-    & $compilerPath /nologo /target:exe /warn:4 /utf8output /codepage:65001 "/out:$outputPath\CleanSystem.Tests.exe" /reference:System.dll /reference:System.Core.dll ('/reference:' + (Join-Path $frameworkPath 'WPF\WindowsBase.dll')) @testSources
+    & $compilerPath /nologo /target:exe /warn:4 /utf8output /codepage:65001 "/out:$outputPath\CleanSystem.Tests.exe" /reference:System.dll /reference:System.Core.dll ('/reference:' + (Join-Path $frameworkPath 'System.Web.Extensions.dll')) ('/reference:' + (Join-Path $frameworkPath 'WPF\WindowsBase.dll')) @testSources
     if ($LASTEXITCODE -ne 0) { throw 'Test build failed.' }
     & (Join-Path $outputPath 'CleanSystem.Tests.exe') (Join-Path $PSScriptRoot 'test-output')
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }

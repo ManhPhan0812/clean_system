@@ -19,9 +19,9 @@ using System.Windows.Threading;
 [assembly: AssemblyDescription("Ứng dụng dọn file tạm, cache lập trình, dự án cũ và Thùng rác trên Windows.")]
 [assembly: AssemblyCompany("Until You")]
 [assembly: AssemblyCopyright("by Until You")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 namespace CleanSystem
 {
@@ -35,7 +35,8 @@ namespace CleanSystem
             try
             {
                 int elevatedTempDays;
-                bool elevatedTemp = TempElevation.TryReadArguments(args, out elevatedTempDays);
+                string[] elevatedRows;
+                bool elevatedTemp = TempElevation.TryReadArguments(args, out elevatedTempDays, out elevatedRows);
                 var application = new Application();
                 if (!smoke)
                 {
@@ -45,7 +46,7 @@ namespace CleanSystem
                     };
                 }
                 var controller = new MainController();
-                if (elevatedTemp) controller.ConfigureWindowsTemp(elevatedTempDays);
+                if (elevatedTemp) controller.ConfigureWindowsTemp(elevatedTempDays, elevatedRows);
                 if (smoke) return controller.RunSmokeSuite();
                 controller.StartBackgroundDiscovery();
                 application.Run(controller.Window);
@@ -221,7 +222,9 @@ namespace CleanSystem
                 catch (Exception e) { ShowError(e.Message); }
             };
             Find<Button>("StorageButton").Click += delegate { Open("ms-settings:storagesense"); };
+            Find<Button>("DeepCleanButton").Click += delegate { RunDeepClean(); };
             Find<Button>("LogButton").Click += delegate { ShowLogHistory(); };
+            Find<Button>("ExtensionsButton").Click += delegate { if (!busy) BuildOldExtensionsWindow(new ExtensionCleanup(otherRecycleService), logDirectory).ShowDialog(); };
             Window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy)
                 {
@@ -276,24 +279,26 @@ namespace CleanSystem
             Find<Button>("TempAdminButton").IsEnabled = !busy;
         }
 
-        public void ConfigureWindowsTemp(int days)
+        public void ConfigureWindowsTemp(int days, params string[] rows)
         {
             SetMode(false);
             ageBox.SelectedItem = ageBox.Items.Cast<ComboBoxItem>().Single(item => item.Tag.ToString() == days.ToString(CultureInfo.InvariantCulture));
-            foreach (var group in (IEnumerable<CleanupGroup>)groupsGrid.ItemsSource) group.Selected = group.Id == "windows-temp";
+            foreach (var group in (IEnumerable<CleanupGroup>)groupsGrid.ItemsSource) group.Selected = group.Id == "windows-temp" || rows.Contains(group.Id);
             groupsGrid.Items.Refresh(); UpdateSelection();
-            statusText.Text = administrator() ? "Đã mở bằng quyền quản trị. Bấm Quét ổ C để đọc lại Windows Temp, xem danh sách rồi xác nhận dọn." : "Chưa được cấp quyền quản trị. Có thể quét bằng quyền hiện tại hoặc bấm Cấp quyền Windows Temp.";
+            statusText.Text = administrator() ? "Đã mở bằng quyền quản trị. Bấm Quét ổ C để đọc lại các mục đã tích, xem danh sách rồi xác nhận dọn." : "Chưa được cấp quyền quản trị. Có thể quét bằng quyền hiện tại hoặc bấm Cấp quyền quản trị.";
         }
 
         private bool RequestTempElevation()
         {
             if (busy || developerMode || recycleMode || workspaceMode || administrator()) return false;
             declinedTempElevation = true;
-            if (!ConfirmAction("Cấp quyền dọn Windows Temp?", "Một số mục trong C:\\Windows\\Temp cần quyền quản trị, giống hộp thoại quyền khi bạn xóa bằng File Explorer.\n\nChọn Có để Windows hiện UAC và mở lại ứng dụng bằng quyền quản trị. Sau đó quét lại Windows Temp, xem danh sách và xác nhận dọn. Chưa xóa file ở bước cấp quyền.\n\nChọn Không hoặc từ chối UAC để giữ ứng dụng hiện tại và tiếp tục với các file đang có quyền truy cập. Các mục thiếu quyền sẽ được bỏ qua.")) return false;
+            if (!ConfirmAction("Cấp quyền dọn Windows Temp?", "Một số mục trong C:\\Windows\\Temp, log CBS và memory dump cần quyền quản trị, giống hộp thoại quyền khi bạn xóa bằng File Explorer.\n\nChọn Có để Windows hiện UAC và mở lại ứng dụng bằng quyền quản trị; các mục rác hệ thống đã tích được tích lại. Sau đó quét lại, xem danh sách và xác nhận dọn. Chưa xóa file ở bước cấp quyền.\n\nChọn Không hoặc từ chối UAC để giữ ứng dụng hiện tại và tiếp tục với các file đang có quyền truy cập. Các mục thiếu quyền sẽ được bỏ qua.")) return false;
             try {
                 int days = Int32.Parse(((ComboBoxItem)ageBox.SelectedItem).Tag.ToString());
+                string[] rows = ((IEnumerable<CleanupGroup>)groupsGrid.ItemsSource)
+                    .Where(group => group.Selected && SystemCleanup.NeedsAdministrator(group.Id)).Select(group => group.Id).ToArray();
                 var info = TempElevation.CreateStartInfo(Assembly.GetExecutingAssembly().Location, days,
-                    new System.Windows.Interop.WindowInteropHelper(Window).Handle);
+                    new System.Windows.Interop.WindowInteropHelper(Window).Handle, rows);
                 if (!elevationLauncher(info)) { statusText.Text = "Không mở được bản quản trị. Ứng dụng hiện tại vẫn hoạt động."; return false; }
                 Window.Close(); return true;
             }
@@ -302,6 +307,23 @@ namespace CleanSystem
             }
             catch (Exception e) { statusText.Text = "Không mở được bản quản trị: " + e.Message; }
             return false;
+        }
+
+        private void RunDeepClean()
+        {
+            if (busy) return;
+            if (!ConfirmAction("Dọn sâu Windows?", "Mở PowerShell bằng quyền quản trị và chạy hai lệnh chính thức của Microsoft:\n\n• Delete-DeliveryOptimizationCache: xóa cache chia sẻ bản cập nhật.\n• DISM /StartComponentCleanup: xóa phiên bản thành phần cũ trong WinSxS (có thể mất vài phút; không dùng /ResetBase).\n\nKết quả hiện trong cửa sổ PowerShell, không ghi vào nhật ký của ứng dụng.\n\nChọn Có để tiếp tục.")) return;
+            try
+            {
+                statusText.Text = elevationLauncher(SystemCleanup.CreateDeepCleanStartInfo())
+                    ? "Đã mở PowerShell quản trị. Chờ lệnh chạy xong rồi bấm Làm mới để xem dung lượng trống."
+                    : "Không mở được PowerShell quản trị.";
+            }
+            catch (System.ComponentModel.Win32Exception e)
+            {
+                statusText.Text = e.NativeErrorCode == 1223 ? "Bạn chưa cấp quyền quản trị. Chưa chạy lệnh nào." : "Không mở được PowerShell quản trị: " + e.Message;
+            }
+            catch (Exception e) { statusText.Text = "Không mở được PowerShell quản trị: " + e.Message; }
         }
 
         private void ResetGroups()
@@ -348,7 +370,7 @@ namespace CleanSystem
             Find<TextBlock>("PageTitle").Text = developer ? "Biết dữ liệu nào đang chiếm chỗ." : "Thêm chỗ trống. Bớt file tạm.";
             Find<TextBlock>("PageSubtitle").Text = developer ? "Tự động phát hiện thư mục công cụ, ứng dụng và cache thực tế trên ổ C của máy này." : "Xem dung lượng có thể dọn trước khi quyết định xóa.";
             Find<TextBlock>("ListTitle").Text = developer ? "Dữ liệu Other phát hiện trên máy" : "Chọn nhóm cần dọn";
-            Find<TextBlock>("ListSubtitle").Text = developer ? "Bấm Quét Other để tự xếp mục lớn nhất lên đầu; dọn phần cache an toàn, chạy lệnh CLI hoặc đưa vào Thùng rác." : "File tạm được chọn sẵn. Báo cáo lỗi và cache đồ họa là tùy chọn.";
+            Find<TextBlock>("ListSubtitle").Text = developer ? "Bấm Quét Other để tự xếp mục lớn nhất lên đầu; dọn phần cache an toàn, chạy lệnh CLI hoặc đưa vào Thùng rác." : "File tạm được chọn sẵn. Báo cáo lỗi, cache đồ họa và rác hệ thống là tùy chọn.";
             Find<TextBlock>("SafetyText").Text = developer ? "Dọn hàng loạt (Chọn tất cả → Dọn mục đã chọn →) chỉ xóa các phần cache an toàn và bỏ qua cấu hình/dữ liệu người dùng. Nút Thùng rác dùng Shell IFileOperation có thể khôi phục (bị chặn nếu mục vượt dung lượng Thùng rác). Chạy lệnh CLI luôn xác nhận đích trước khi chạy." : "Chỉ dọn các thư mục tạm cho phép trên ổ C. Bỏ qua file đang dùng và đường dẫn liên kết. Không đụng tới Downloads, tài liệu, Registry hay file hệ thống.";
             scanButton.Content = developer ? "Quét Other" : "Quét ổ C";
             cleanEmptyDirsBox.Visibility = developer ? Visibility.Collapsed : Visibility.Visible;
@@ -439,7 +461,7 @@ namespace CleanSystem
         {
             var source = groupsGrid.ItemsSource as IEnumerable<CleanupGroup>;
             if (source == null) return new List<CleanupGroup>();
-            return source.Where(g => g.CanClean && CanAccessGroup(g.Id)).ToList();
+            return source.Where(g => g.CanClean && CanAccessGroup(g.Id) && !SystemCleanup.IsDiagnosticDump(g.Id)).ToList();
         }
 
         private Dictionary<string, bool> SnapshotSelectableStates(IEnumerable<CleanupGroup> groups, out bool hadAllSelected)
@@ -451,7 +473,7 @@ namespace CleanSystem
                     if (group.CanClean && CanAccessGroup(group.Id))
                         states[group.Id] = group.Selected;
             }
-            hadAllSelected = states.Count > 0 && states.Values.All(v => v);
+            hadAllSelected = states.Count > 0 && states.Where(s => !SystemCleanup.IsDiagnosticDump(s.Key)).All(s => s.Value);
             return states;
         }
 
@@ -464,7 +486,7 @@ namespace CleanSystem
                 bool wasSelected;
                 if (states.TryGetValue(group.Id, out wasSelected))
                     group.Selected = wasSelected;
-                else if (selectNewIfAllWereSelected)
+                else if (selectNewIfAllWereSelected && !SystemCleanup.IsDiagnosticDump(group.Id))
                     group.Selected = true;
             }
         }
@@ -505,7 +527,8 @@ namespace CleanSystem
                 return;
             }
             bool selectAll = !selectable.All(g => g.Selected);
-            foreach (var group in selectable) group.Selected = selectAll;
+            // Clearing also clears hand-ticked dumps; selecting leaves them as they are.
+            foreach (var group in selectAll ? selectable : ((IEnumerable<CleanupGroup>)groupsGrid.ItemsSource).Where(g => g.CanClean)) group.Selected = selectAll;
             groupsGrid.Items.Refresh();
             UpdateSelection();
             if (selectAll)
@@ -527,6 +550,8 @@ namespace CleanSystem
             homeButton.IsEnabled = !value; developerButton.IsEnabled = !value; workspaceNavButton.IsEnabled = !value; guideButton.IsEnabled = !value;
             recycleNavButton.IsEnabled = !value; recycleRefreshButton.IsEnabled = !value; recycleOpenButton.IsEnabled = !value;
             Find<Button>("LogButton").IsEnabled = !value;
+            Find<Button>("DeepCleanButton").IsEnabled = !value;
+            Find<Button>("ExtensionsButton").IsEnabled = !value;
             workspaceRootBox.IsEnabled = !value; workspaceBrowseButton.IsEnabled = !value; workspaceIdleBox.IsEnabled = !value;
             workspaceScanButton.IsEnabled = !value; workspaceGrid.IsEnabled = !value;
             Find<ProgressBar>("RecycleProgress").Visibility = value && recycleMode ? Visibility.Visible : Visibility.Collapsed;
@@ -556,7 +581,7 @@ namespace CleanSystem
             var target = singleFolder ? displayedGroups.FirstOrDefault(g => g.Id == groupId && g.IsDeveloper) : null;
             if (singleFolder && (!developerMode || target == null)) return;
             if (singleFolder && !RequireGroupAccess(groupId)) return;
-            if (!developerMode && !administrator() && !declinedTempElevation && displayedGroups.Any(group => group.Id == "windows-temp" && group.Selected))
+            if (!developerMode && !administrator() && !declinedTempElevation && displayedGroups.Any(group => group.Selected && (group.Id == "windows-temp" || SystemCleanup.NeedsAdministrator(group.Id))))
                 if (RequestTempElevation()) return;
             Dictionary<string, bool> preservedSelection = null;
             bool hadAllSelected = false;
@@ -1233,6 +1258,96 @@ namespace CleanSystem
         {
             if (busy || AllGroupCandidates().Count == 0) return;
             BuildPreviewWindow().ShowDialog();
+        }
+
+        internal Window BuildOldExtensionsWindow(ExtensionCleanup cleanup, string targetLogDirectory)
+        {
+            var dialog = new Window { Owner = Window, Title = "Extension bản cũ · VS Code / Cursor", Width = 1040, Height = 640, MinWidth = 800, MinHeight = 440,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = 13 };
+            var outer = new DockPanel { Margin = new Thickness(22) };
+            var intro = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12),
+                Text = "Liệt kê phiên bản cũ không profile nào dùng và đã có bản mới hơn, cùng các thư mục ẩn trình soạn thảo xóa hoặc cài dở. Extension đang dùng, cài đặt và dữ liệu được giữ nguyên. Các mục được chuyển vào Thùng rác; đóng trình soạn thảo trước khi dọn." };
+            DockPanel.SetDock(intro, Dock.Top); outer.Children.Add(intro);
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
+            var removeButton = new Button { Content = "Đưa mục đã chọn vào Thùng rác", Padding = new Thickness(12, 8, 12, 8), IsEnabled = false };
+            var rescanButton = new Button { Content = "Quét lại", Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(10, 0, 0, 0) };
+            actions.Children.Add(removeButton); actions.Children.Add(rescanButton);
+            DockPanel.SetDock(actions, Dock.Bottom); outer.Children.Add(actions);
+            var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) };
+            DockPanel.SetDock(status, Dock.Bottom); outer.Children.Add(status);
+
+            var grid = new DataGrid { AutoGenerateColumns = false, CanUserAddRows = false, CanUserDeleteRows = false, CanUserSortColumns = true };
+            var check = new FrameworkElementFactory(typeof(CheckBox));
+            check.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding("Selected") { Mode = System.Windows.Data.BindingMode.TwoWay, UpdateSourceTrigger = System.Windows.Data.UpdateSourceTrigger.PropertyChanged });
+            check.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            grid.Columns.Add(new DataGridTemplateColumn { Header = "CHỌN", Width = 60, CellTemplate = new DataTemplate { VisualTree = check } });
+            grid.Columns.Add(new DataGridTextColumn { Header = "ỨNG DỤNG", Binding = new System.Windows.Data.Binding("EditorName"), Width = 100, IsReadOnly = true });
+            grid.Columns.Add(new DataGridTextColumn { Header = "EXTENSION", Binding = new System.Windows.Data.Binding("Id"), Width = new DataGridLength(1, DataGridLengthUnitType.Star), IsReadOnly = true });
+            grid.Columns.Add(new DataGridTextColumn { Header = "BẢN CŨ", Binding = new System.Windows.Data.Binding("Version"), Width = 130, IsReadOnly = true });
+            grid.Columns.Add(new DataGridTextColumn { Header = "BẢN ĐANG DÙNG", Binding = new System.Windows.Data.Binding("CurrentVersion"), Width = 140, IsReadOnly = true });
+            grid.Columns.Add(new DataGridTextColumn { Header = "DUNG LƯỢNG", Binding = new System.Windows.Data.Binding("SizeText"), Width = 115, IsReadOnly = true, SortMemberPath = "Bytes" });
+            outer.Children.Add(grid);
+            dialog.Content = outer;
+
+            var items = new List<OldExtensionVersion>();
+            var cancel = new CancellationTokenSource();
+            bool working = false, removing = false;
+            Action updateSelection = () => {
+                var selected = items.Where(i => i.Selected).ToList();
+                removeButton.IsEnabled = !working && selected.Count > 0;
+                status.Text = items.Count == 0 ? "Không có bản extension cũ nào để dọn."
+                    : "Đã chọn " + selected.Count.ToString("N0") + " / " + items.Count.ToString("N0") + " bản cũ · " + Format.Bytes(selected.Sum(i => i.Bytes));
+            };
+            Func<string, Task> reload = async prefix => {
+                working = true; removeButton.IsEnabled = false; rescanButton.IsEnabled = false;
+                status.Text = prefix + "Đang quét extension…";
+                try
+                {
+                    var result = await Task.Run(() => cleanup.Scan(cancel.Token));
+                    items = result.Items; grid.ItemsSource = items;
+                    working = false; updateSelection();
+                    status.Text = prefix + status.Text + String.Concat(result.Warnings.Select(w => "\nBỏ qua " + w));
+                }
+                catch (Exception e) { status.Text = prefix + "Không quét được extension: " + e.Message; }
+                finally { working = false; rescanButton.IsEnabled = true; }
+            };
+            grid.AddHandler(CheckBox.ClickEvent, new RoutedEventHandler(delegate { updateSelection(); }));
+            rescanButton.Click += async delegate { await reload(""); };
+            removeButton.Click += async delegate {
+                var selected = items.Where(i => i.Selected).ToList();
+                if (working || selected.Count == 0) return;
+                var open = selected.Select(i => i.Editor).Distinct().Where(cleanup.IsRunning).Select(editor => editor.Name).ToList();
+                if (open.Count > 0) { status.Text = "Đang chạy: " + String.Join(", ", open) + ". Hãy đóng hẳn rồi bấm lại, hoặc bỏ chọn các mục của ứng dụng đó."; return; }
+                string list = String.Join("\n", selected.Select(i => "• " + i.EditorName + " · " + i.Id + " " + i.Version + " (" + i.SizeText + ")"));
+                if (!ConfirmAction("Đưa extension bản cũ vào Thùng rác?", list + "\n\nTổng " + Format.Bytes(selected.Sum(i => i.Bytes)) + ". Có thể khôi phục từ Thùng rác. Dung lượng chỉ được giải phóng sau khi dọn Thùng rác.")) return;
+
+                working = true; removing = true; removeButton.IsEnabled = false; rescanButton.IsEnabled = false;
+                var handle = new System.Windows.Interop.WindowInteropHelper(dialog).Handle;
+                int moved = 0; long movedBytes = 0; var errors = new List<string>();
+                foreach (var item in selected)
+                {
+                    status.Text = "Đang chuyển " + item.Id + " " + item.Version + "…";
+                    var target = item;
+                    try
+                    {
+                        var outcome = await RecycleBinService.OnSta(() => cleanup.Remove(target, targetLogDirectory, handle));
+                        if (outcome.Moved) { moved++; movedBytes += target.Bytes; }
+                        else errors.Add(target.Id + " " + target.Version + ": " + outcome.Error);
+                    }
+                    catch (Exception e) { errors.Add(target.Id + " " + target.Version + ": " + e.Message); }
+                }
+                string summary = "Đã chuyển " + moved.ToString("N0") + " bản cũ (" + Format.Bytes(movedBytes) + ") vào Thùng rác." +
+                    String.Concat(errors.Select(error => "\n" + error)) + "\n";
+                await reload(summary);
+                removing = false;
+                RefreshDisk();
+            };
+            dialog.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
+                if (removing) e.Cancel = true; else cancel.Cancel();
+            };
+            dialog.Loaded += async delegate { await reload(""); };
+            return dialog;
         }
 
         internal Window BuildLogHistoryWindow(string targetLogDirectory)

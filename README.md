@@ -1,6 +1,6 @@
 # Dọn dẹp ổ cứng
 
-**v1.1.0** · **by Until You**
+**v1.2.0** · **by Until You**
 
 Ứng dụng desktop tiếng Việt để quét và dọn **file tạm trên ổ C**, thống kê & dọn **Other / dữ liệu lập trình**, thu hồi dung lượng **Dự án cũ trên mọi ổ đĩa**, và dọn **Thùng rác**, viết bằng C# / WPF. Chạy tại máy, không gửi dữ liệu lên mạng, không cần cài Node.js, Python hoặc .NET SDK.
 
@@ -17,7 +17,7 @@ Nút **Làm mới** cạnh **Dung lượng trống · C:** có trên cả **Dọ
 5. Bấm **Dọn mục đã chọn** và đọc xác nhận. File được xóa **vĩnh viễn**, không qua Thùng rác.
 6. Quét lại sau khi dọn để cập nhật. Có thể bấm **Dừng**; những file đã xóa trước khi dừng không được khôi phục.
 
-Ứng dụng khởi động tức thì bằng quyền tài khoản hiện tại (bước dò tìm CLI lập trình chạy ngầm song song sau khi giao diện hiển thị). Khi quét có chọn **File tạm Windows** mà chưa có quyền quản trị, ứng dụng hỏi **Có / Không**: chọn **Có** để Windows hiện UAC và mở lại chính EXE bằng quyền quản trị; chọn **Không** hoặc từ chối UAC để tiếp tục bằng quyền hiện tại, bỏ qua mục thiếu quyền. Có thể bấm **Cấp quyền Windows Temp** để thử lại. Bản quản trị giữ lựa chọn tuổi file, chỉ chọn nhóm Windows Temp và yêu cầu quét lại rồi xác nhận dọn; không chuyển danh sách file từ bản cũ và không tự xóa sau UAC.
+Ứng dụng khởi động tức thì bằng quyền tài khoản hiện tại (bước dò tìm CLI lập trình chạy ngầm song song sau khi giao diện hiển thị). Khi quét có chọn **File tạm Windows**, log CBS hoặc memory dump mà chưa có quyền quản trị, ứng dụng hỏi **Có / Không**: chọn **Có** để Windows hiện UAC và mở lại chính EXE bằng quyền quản trị; chọn **Không** hoặc từ chối UAC để tiếp tục bằng quyền hiện tại, bỏ qua mục thiếu quyền. Có thể bấm **Cấp quyền quản trị** để thử lại. Bản quản trị giữ lựa chọn tuổi file, tích nhóm Windows Temp cùng các mục rác hệ thống đã tích trước đó và yêu cầu quét lại rồi xác nhận dọn; không chuyển danh sách file từ bản cũ và không tự xóa sau UAC.
 
 ## Phạm vi và cách kiểm tra (Dọn file tạm)
 
@@ -28,6 +28,11 @@ Chỉ quét các đường dẫn sau nếu nằm trên ổ C:
 - `%PROGRAMDATA%\Microsoft\Windows\WER\ReportArchive` và `ReportQueue` (tùy chọn).
 - `%LOCALAPPDATA%\D3DSCache`, `%LOCALAPPDATA%\NVIDIA\DXCache`, `%LOCALAPPDATA%\NVIDIA\GLCache`, `%LOCALAPPDATA%\AMD\DxCache` (cache shader đồ họa · tùy chọn, tự bỏ qua file đang mở).
 - `%LOCALAPPDATA%\CrashDumps` (file `.dmp` lỗi ứng dụng · tùy chọn).
+- Rác hệ thống (tùy chọn, chỉ xóa đúng tên file, không đi vào thư mục con trừ `LiveKernelReports`):
+  - `%LOCALAPPDATA%\Microsoft\Windows\Explorer`: `thumbcache_*.db`, `iconcache_*.db` (file Explorer đang mở được bỏ qua).
+  - `%WINDIR%\Logs\CBS`: `CbsPersist_*.log`/`.cab` · `%WINDIR%\Minidump` và `%WINDIR%\LiveKernelReports`: `*.dmp` · `%WINDIR%\MEMORY.DMP`. Các mục này cần quyền quản trị (trừ cache ảnh thu nhỏ). Dump dùng để tìm nguyên nhân màn hình xanh nên **Chọn tất cả** không tích chúng; muốn xóa phải tích từng dòng.
+
+Nút **Dọn sâu Windows** trên thanh bên mở PowerShell quản trị (sau xác nhận và UAC) để chạy `Delete-DeliveryOptimizationCache -Force` và `DISM /Online /Cleanup-Image /StartComponentCleanup` (không dùng `/ResetBase`). Kết quả hiện trong cửa sổ đó, không ghi vào nhật ký ứng dụng.
 
 Báo cáo lỗi, cache shader và crash dumps là nhóm tùy chọn, không chọn sẵn. Xóa nhóm `ReportQueue` có thể làm mất báo cáo lỗi chưa gửi.
 
@@ -41,7 +46,7 @@ Mỗi nhóm có thể dọn giới hạn `100.000` ứng viên file trong bộ n
 
 Tất cả nhật ký lưu ở `%LOCALAPPDATA%\CleanSystem\Logs` với cờ `WriteThrough` (không xóa dữ liệu nếu chưa tạo/ghi được nhật ký). Bấm **Nhật ký dọn dẹp** trên thanh bên để mở trình xem lịch sử ngay trong ứng dụng:
 
-- Tổng hợp tổng số phiên chạy, tổng số mục đã xóa và tổng dung lượng giải phóng từ cả 4 loại log (`cleanup-*.tsv`, `command-*.log`, `recycle-bin-*.log`, `workspace-*.log`).
+- Tổng hợp tổng số phiên chạy, tổng số mục đã xóa và tổng dung lượng giải phóng từ cả 4 loại log (`cleanup-*.tsv`, `command-*.log`, `recycle-bin-*.log`, `workspace-*.log`). Thao tác đưa vào Thùng rác (`recycle-move-*.log`) được liệt kê nhưng không tính là đã xóa hay giải phóng.
 - Chọn từng dòng để đọc nội dung chi tiết ngay bên dưới, bấm **Mở thư mục Logs ↗** để mở trong File Explorer, hoặc **Xóa nhật ký > 90 ngày** để dọn các tệp nhật ký cũ do ứng dụng tạo ra.
 
 ## Dự án cũ (Workspace Cleaner)
@@ -58,6 +63,15 @@ Mở **Dự án cũ** trên sidebar để tìm các thư mục build và depende
    - `build.gradle`, `build.gradle.kts`, `settings.gradle*` → `build`, `.gradle`
    - `pyproject.toml`, `requirements.txt`, `setup.py`, `*.py` → `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, và `.venv`/`venv` (môi trường ảo Python luôn là tùy chọn, **không tự động chọn sẵn**).
 4. Khi dọn `node_modules` (ví dụ dự án dùng `pnpm` hoặc monorepo), các junction/symlink nằm bên trong chỉ bị gỡ liên kết (`RemoveDirectoryW`/`DeleteFileW` trên chính điểm liên kết) mà **không bao giờ đệ quy sang thư mục đích bên ngoài**. Trước khi xóa, ứng dụng kiểm tra lại tệp cấu hình dự án vẫn còn tồn tại và ghi nhật ký `workspace-*.log`.
+
+## Extension bản cũ (VS Code / Cursor)
+
+Mở **Extension cũ** trên sidebar để liệt kê các thư mục phiên bản cũ trong `%USERPROFILE%\.vscode\extensions` và `%USERPROFILE%\.cursor\extensions`. Một thư mục chỉ được liệt kê khi không `extensions.json` nào (mặc định hoặc của từng profile) đang dùng nó, và thuộc một trong hai loại:
+
+- cùng extension đó có phiên bản **mới hơn** đang được dùng và còn trên đĩa, hoặc
+- thư mục ẩn dạng `.<GUID>` mà trình soạn thảo xóa hoặc cài dở (hiện là **Thư mục ẩn còn sót**).
+
+Extension đang dùng, cài đặt và extension không có bản thay thế được giữ nguyên. Nếu một danh sách không đọc được, ứng dụng bỏ qua toàn bộ trình soạn thảo đó. Bỏ tích mục muốn giữ, đóng VS Code/Cursor rồi bấm **Đưa mục đã chọn vào Thùng rác**; dung lượng chỉ được giải phóng sau khi dọn Thùng rác. Nhật ký lưu tại `recycle-move-*.log`. Không hỗ trợ bản portable, Insiders hoặc thư mục extension tùy chỉnh.
 
 ## Thùng rác
 
@@ -79,6 +93,11 @@ Mở **Other / trên máy** rồi bấm **Quét Other** (hoặc **Quét thư m�
      - **Thư mục cache an toàn & dọn hàng loạt** (`Chọn tất cả` trước hoặc sau khi quét → `Dọn mục đã chọn →`, hoặc nút `Dọn cache` ngay trên dòng): Gradle (`caches` giữ `modules-2`, `daemon` logs, `wrapper\dists`, `configuration-cache`, `native`), Cargo (`registry\cache`, `registry\src`, `git`), Rustup (`downloads`, `tmp`), Poetry, Chocolatey, Scoop, `.dartServer`, `.android\cache`/`build-cache`, `SquirrelTemp` & các bộ cập nhật `*-updater`, `C:\AMD`, `C:\NVIDIA\DisplayDriver`, `Playwright`/`Cypress`/`Puppeteer`.
      - **Ứng dụng & trình duyệt bảo vệ dữ liệu cá nhân (`SafeSubcaches` / `BrowserSubcaches`)**: Tự động chỉ dọn các thư mục con `Cache`, `Code Cache`, `GPUCache`, `DawnCache`, `ShaderCache`, `CachedData`, `Media Cache Files` bên trong VS Code, Cursor, JetBrains, Spotify (`Data`/`Storage`), Adobe, CapCut/Bytedance, Teams, Chrome, Edge, Brave, Zalo… và **tuyệt đối giữ nguyên** `User`, `Cookies`, `Login Data`, `Local Storage`, `tdata`, `Projects`, `extensions`.
    - **Xem cây thư mục con & Đưa vào Thùng rác có thể khôi phục (Hướng 2)**: Bấm **Cách dọn / Chi tiết…** để đo dung lượng từng thư mục con bên trong mục Other đang chọn. Với các thư mục không thuộc diện bảo vệ hệ thống (`Package Cache`, `Programs`, `Docker\wsl`, `.rustup`, `Android\Sdk`, `C:\dev`…), có thể bấm **Vào Thùng rác** (hoặc **Đưa mục con vào Thùng rác**) sử dụng Windows Shell `IFileOperation` (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE`) kèm khóa kiểm tra cờ `TSF_DELETE_RECYCLE_IF_POSSIBLE` (`0x0080`) để tự động hủy nếu Windows định chuyển sang xóa vĩnh viễn. Nhật ký lưu tại `recycle-move-*.log`.
+
+### Cache app Microsoft Store
+
+- **Cache app Microsoft Store · Packages**: chỉ xóa `TempState`, `AC\INetCache`, `AC\Temp`, `LocalCache\Local\go-build` và các thư mục cache bên trong `LocalCache` của từng app. Giữ `LocalState`, cấu hình, phiên đăng nhập và virtualenv. Thư mục này không thể đưa vào Thùng rác.
+- **uv · cache trong app …**: nếu một app Store (ví dụ Codex) có cache uv riêng, nút **Chạy lệnh** xóa trọn nội dung cache đó thay vì xóa lẻ từng file. Ứng dụng từ chối chạy khi app Store đó còn mở (với Codex là cả khi Codex/ChatGPT chạy ngoài app Store).
 
 ### Cache Windows Update
 
@@ -103,6 +122,8 @@ Script dùng trình biên dịch .NET Framework có sẵn trong Windows (`csc.ex
 - `src/Commands.cs`: tạo lệnh cố định, ghim biến môi trường, kiểm tra đích/tiến trình đang chạy, chạy CLI/PowerShell qua Windows Job Object.
 - `src/WorkspaceCleaner.cs`: quét và dọn thư mục build dự án cũ theo tệp cấu hình dự án trên mọi ổ đĩa, gỡ liên kết junction an toàn, hộp thoại chọn thư mục `IFileOpenDialog`.
 - `src/LogHistory.cs`: phân tích, tổng hợp và dọn dẹp lịch sử nhật ký của cả 4 phân hệ.
+- `src/SystemCleanup.cs`: tên file rác hệ thống được phép xóa và lệnh Dọn sâu Windows.
+- `src/ExtensionCleanup.cs`: nhận diện phiên bản extension VS Code/Cursor đã bị thay thế và đưa vào Thùng rác.
 - `src/WindowsUpdate.cs`: kiểm tra trạng thái cập nhật WUA và dọn cache với khởi động lại dịch vụ trong `finally`.
 - `src/TempElevation.cs`: khởi chạy lại chính EXE qua UAC để quét/dọn Windows Temp.
 - `src/RecycleBin.cs` & `src/ShellRecycleBin.cs`: đo và dọn từng mục Thùng rác trên mọi ổ đĩa qua `SHQueryRecycleBinW` và `IFileOperation` trên luồng STA.

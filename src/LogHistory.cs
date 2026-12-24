@@ -148,9 +148,9 @@ namespace CleanSystem
                     if (lines[i].Contains(" END "))
                     {
                         int moved = ExtractInt(lines[i], @"moved=(\d+)");
-                        entry.DeletedCount = moved;
-                        entry.FreedBytes = ExtractLong(lines[i], @"bytes=(\d+)");
-                        entry.Summary = (moved > 0 ? "Đã đưa vào Thùng rác" : "Không đưa được vào Thùng rác") + (target.Length > 0 ? " · " + target : "");
+                        // Moving to the Recycle Bin frees nothing; emptying the bin is logged and counted separately.
+                        entry.Summary = (moved > 0 ? "Đã đưa vào Thùng rác (" + Format.Bytes(ExtractLong(lines[i], @"bytes=(\d+)")) + ")" : "Không đưa được vào Thùng rác") +
+                            (target.Length > 0 ? " · " + target : "");
                         break;
                     }
                 }

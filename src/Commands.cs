@@ -81,8 +81,47 @@ namespace CleanSystem
         }
     }
 
+    // A folder below %LOCALAPPDATA%\Packages is named after the package family, so running
+    // processes can be matched to the app whose data is about to be cleared.
+    internal static class StorePackages
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetPackageFamilyName(IntPtr process, ref uint length, StringBuilder name);
+
+        internal static bool IsRunning(string familyName)
+        {
+            bool found = false;
+            foreach (var process in Process.GetProcesses())
+            {
+                using (process)
+                {
+                    if (!found) found = String.Equals(FamilyOf(process.Id), familyName, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            return found;
+        }
+
+        internal static string FamilyOf(int processId)
+        {
+            IntPtr handle = OpenProcess(0x1000, false, processId); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (handle == IntPtr.Zero) return null;
+            try
+            {
+                uint length = 256;
+                var name = new StringBuilder((int)length);
+                return GetPackageFamilyName(handle, ref length, name) == 0 ? name.ToString() : null;
+            }
+            finally { CloseHandle(handle); }
+        }
+    }
+
     internal sealed class CommandRunner
     {
+        internal Func<string, bool> PackageRunning = StorePackages.IsRunning;
         private readonly Func<List<CleanupGroup>> definitionsProvider;
         private readonly bool requireCDrive;
         private readonly Func<string, string> resolveTool;
@@ -396,6 +435,13 @@ namespace CleanSystem
             if ((group.OwnerGuard == "java" || group.Id == "gradle-caches" || group.Id == "gradle-daemon") && javaActive()) throw new IOException("Java/Gradle đang chạy. Đóng IDE và dừng daemon trước khi chạy lệnh.");
             if ((group.OwnerGuard == "codex" || group.Id == "codex-data") && codexActive()) throw new IOException("Codex/ChatGPT đang chạy. Đóng ứng dụng đó rồi chạy lại Dọn dẹp ổ cứng để reset .codex.");
             if ((group.OwnerGuard == "dotnet" || group.Id == "nuget-http-cache" || group.Id == "nuget-global-packages") && dotnetActive()) throw new IOException("Visual Studio / MSBuild / dotnet đang chạy. Đóng IDE và dừng build trước khi dọn NuGet cache.");
+            if (group.OwnerGuard != null && group.OwnerGuard.StartsWith("package:", StringComparison.Ordinal))
+            {
+                string family = group.OwnerGuard.Substring("package:".Length);
+                // Codex can also run outside its Store package (CLI, editor extension) and use the same files.
+                if (PackageRunning(family) || (family.StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) && codexActive()))
+                    throw new IOException(family.Split('_')[0] + " đang chạy. Đóng hẳn ứng dụng rồi chạy lại.");
+            }
             if (plan.Action == CommandAction.WindowsUpdateDownloads && !administrator()) throw new IOException("Mục Windows Update cần quyền quản trị. Đóng ứng dụng, nhấp phải DonDepOCung.exe và chọn Run as administrator. Chưa dừng dịch vụ hoặc xóa dữ liệu.");
         }
 
